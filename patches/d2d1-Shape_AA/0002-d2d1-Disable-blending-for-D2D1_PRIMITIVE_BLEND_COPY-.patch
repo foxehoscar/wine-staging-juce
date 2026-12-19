@@ -1,0 +1,32 @@
+From da495a506b9cd7d5b0da95b852708295dd6a1a67 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 16/17] d2d1: Disable blending for D2D1_PRIMITIVE_BLEND_COPY
+ draws.
+
+The primitive blend mode was stored but draws always blended source
+over the target.
+
+Written with OpenAI Codex.
+---
+ dlls/d2d1/device.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 5e509f9865b..8fb19b336ad 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -174,7 +174,9 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+     ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
+     if (brush)
+     {
+-        ID3D11DeviceContext1_OMSetBlendState(context, render_target->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
++        ID3D11DeviceContext1_OMSetBlendState(context,
++                render_target->drawing_state.primitiveBlend == D2D1_PRIMITIVE_BLEND_COPY
++                ? NULL : render_target->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+         d2d_brush_bind_resources(brush, render_target, 0);
+     }
+     else
+-- 
+2.56.1
+

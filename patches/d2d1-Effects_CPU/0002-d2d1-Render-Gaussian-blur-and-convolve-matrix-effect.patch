@@ -1,0 +1,429 @@
+From 8802a511039999e4e337d7ff95f92b7cf14f2a5e Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 09/17] d2d1: Render Gaussian blur and convolve matrix effects
+ on the CPU in DrawImage().
+
+DrawImage() only handled bitmaps; for effect images it printed a FIXME
+and drew nothing. JUCE 8 blurs glows (CLSID_D2D1GaussianBlur) and drop
+shadows (chains of CLSID_D2D1ConvolveMatrix) this way, and draws the
+result with D2D1_COMPOSITE_MODE_SOURCE_COPY over the unblurred image,
+so the shapes stayed sharp.
+
+Read the input bitmap back through a CPU-readable copy, apply the
+effects on the CPU, and draw the result as a bitmap. The output covers
+the input's bounds. Handle D2D1_COMPOSITE_MODE_SOURCE_COPY by clearing
+the destination rectangle first, for bitmaps as well. This is a
+fallback until effects are rendered through the transform graph.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/d2d1/device.c | 370 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 369 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 0e947017aca..b0db8c0c459 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -2936,11 +2936,349 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_DrawGlyphRun
+     d2d_device_context_draw_glyph_run(context, baseline_origin, glyph_run, glyph_run_desc, brush, measuring_mode);
+ }
+ 
++struct d2d_cpu_image
++{
++    D2D1_SIZE_U size;
++    D2D1_PIXEL_FORMAT format;
++    float dpi_x, dpi_y;
++    unsigned int bpp;
++    BYTE *data;
++};
++
++static void d2d_cpu_image_cleanup(struct d2d_cpu_image *image)
++{
++    free(image->data);
++    image->data = NULL;
++}
++
++static unsigned int d2d_cpu_image_bpp(DXGI_FORMAT format)
++{
++    switch (format)
++    {
++        case DXGI_FORMAT_B8G8R8A8_UNORM:
++        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++        case DXGI_FORMAT_B8G8R8X8_UNORM:
++        case DXGI_FORMAT_R8G8B8A8_UNORM:
++        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++            return 4;
++        case DXGI_FORMAT_A8_UNORM:
++            return 1;
++        default:
++            return 0;
++    }
++}
++
++static HRESULT d2d_device_context_read_bitmap(struct d2d_device_context *context, ID2D1Bitmap *iface,
++        struct d2d_cpu_image *image)
++{
++    struct d2d_bitmap *bitmap = unsafe_impl_from_ID2D1Bitmap(iface);
++    D2D1_BITMAP_PROPERTIES1 desc;
++    D2D1_MAPPED_RECT mapped;
++    ID2D1Bitmap1 *staging;
++    unsigned int y, row;
++    HRESULT hr;
++
++    if (!bitmap || !(image->bpp = d2d_cpu_image_bpp(bitmap->format.format)))
++    {
++        FIXME("Unhandled bitmap format %#x.\n", bitmap ? bitmap->format.format : 0);
++        return E_NOTIMPL;
++    }
++
++    image->size = bitmap->pixel_size;
++    image->format = bitmap->format;
++    image->dpi_x = bitmap->dpi_x;
++    image->dpi_y = bitmap->dpi_y;
++
++    desc.pixelFormat = bitmap->format;
++    desc.dpiX = bitmap->dpi_x;
++    desc.dpiY = bitmap->dpi_y;
++    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
++    desc.colorContext = NULL;
++
++    if (FAILED(hr = ID2D1DeviceContext6_CreateBitmap(&context->ID2D1DeviceContext6_iface,
++            image->size, NULL, 0, &desc, &staging)))
++        return hr;
++
++    if (SUCCEEDED(hr = ID2D1Bitmap1_CopyFromBitmap(staging, NULL, iface, NULL))
++            && SUCCEEDED(hr = ID2D1Bitmap1_Map(staging, D2D1_MAP_OPTIONS_READ, &mapped)))
++    {
++        row = image->size.width * image->bpp;
++        if (!(image->data = malloc(row * image->size.height)))
++            hr = E_OUTOFMEMORY;
++        else
++            for (y = 0; y < image->size.height; ++y)
++                memcpy(image->data + y * row, mapped.bits + y * mapped.pitch, row);
++        ID2D1Bitmap1_Unmap(staging);
++    }
++
++    ID2D1Bitmap1_Release(staging);
++    return hr;
++}
++
++/* Blurs one line of "count" pixels, "stride" bytes apart, of "bpp" interleaved
++ * channels. Pixels outside the line are transparent (soft border) or the edge
++ * pixel (hard border). */
++static void d2d_blur_line(BYTE *line, unsigned int count, unsigned int stride, unsigned int bpp,
++        const float *kernel, int radius, BOOL hard, float *tmp)
++{
++    int i, k, j, c;
++
++    for (i = 0; i < count; ++i)
++    {
++        for (c = 0; c < bpp; ++c)
++            tmp[i * bpp + c] = 0.0f;
++        for (k = -radius; k <= radius; ++k)
++        {
++            j = i + k;
++            if (j < 0 || j >= (int)count)
++            {
++                if (!hard)
++                    continue;
++                j = j < 0 ? 0 : count - 1;
++            }
++            for (c = 0; c < bpp; ++c)
++                tmp[i * bpp + c] += kernel[k + radius] * line[j * stride + c];
++        }
++    }
++
++    for (i = 0; i < count; ++i)
++        for (c = 0; c < bpp; ++c)
++            line[i * stride + c] = min(255.0f, tmp[i * bpp + c] + 0.5f);
++}
++
++static HRESULT d2d_cpu_image_gaussian_blur(struct d2d_cpu_image *image, float sigma, BOOL hard)
++{
++    unsigned int w = image->size.width, h = image->size.height, bpp = image->bpp, x, y;
++    float *kernel, *tmp, sum = 0.0f;
++    int radius, k;
++
++    if (sigma <= 0.0f || !w || !h)
++        return S_OK;
++
++    radius = min((int)ceilf(3.0f * sigma), 256);
++    if (!(kernel = malloc((2 * radius + 1) * sizeof(*kernel))))
++        return E_OUTOFMEMORY;
++    if (!(tmp = malloc(max(w, h) * bpp * sizeof(*tmp))))
++    {
++        free(kernel);
++        return E_OUTOFMEMORY;
++    }
++
++    for (k = -radius; k <= radius; ++k)
++        sum += kernel[k + radius] = expf(-(float)(k * k) / (2.0f * sigma * sigma));
++    for (k = 0; k <= 2 * radius; ++k)
++        kernel[k] /= sum;
++
++    for (y = 0; y < h; ++y)
++        d2d_blur_line(image->data + y * w * bpp, w, bpp, bpp, kernel, radius, hard, tmp);
++    for (x = 0; x < w; ++x)
++        d2d_blur_line(image->data + x * bpp, h, w * bpp, bpp, kernel, radius, hard, tmp);
++
++    free(tmp);
++    free(kernel);
++    return S_OK;
++}
++
++/* feConvolveMatrix-style convolution of premultiplied pixels. */
++static HRESULT d2d_cpu_image_convolve(struct d2d_cpu_image *image, const float *kernel,
++        int size_x, int size_y, int target_x, int target_y, float divisor, float bias, BOOL hard)
++{
++    unsigned int w = image->size.width, h = image->size.height, bpp = image->bpp;
++    int x, y, i, j, sx, sy, c;
++    float acc[4], v;
++    BYTE *out;
++
++    if (!(out = malloc(w * h * bpp)))
++        return E_OUTOFMEMORY;
++    if (divisor == 0.0f)
++        divisor = 1.0f;
++
++    for (y = 0; y < h; ++y)
++    {
++        for (x = 0; x < w; ++x)
++        {
++            acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
++            for (j = 0; j < size_y; ++j)
++            {
++                sy = y - target_y + j;
++                if (sy < 0 || sy >= (int)h)
++                {
++                    if (!hard)
++                        continue;
++                    sy = sy < 0 ? 0 : h - 1;
++                }
++                for (i = 0; i < size_x; ++i)
++                {
++                    sx = x - target_x + i;
++                    if (sx < 0 || sx >= (int)w)
++                    {
++                        if (!hard)
++                            continue;
++                        sx = sx < 0 ? 0 : w - 1;
++                    }
++                    v = kernel[(size_y - 1 - j) * size_x + (size_x - 1 - i)];
++                    for (c = 0; c < bpp; ++c)
++                        acc[c] += v * image->data[(sy * w + sx) * bpp + c];
++                }
++            }
++            for (c = 0; c < bpp; ++c)
++            {
++                v = acc[c] / divisor + bias * 255.0f;
++                out[(y * w + x) * bpp + c] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (BYTE)(v + 0.5f);
++            }
++            /* Keep premultiplied colours valid. */
++            if (bpp == 4)
++                for (c = 0; c < 3; ++c)
++                    out[(y * w + x) * 4 + c] = min(out[(y * w + x) * 4 + c], out[(y * w + x) * 4 + 3]);
++        }
++    }
++
++    free(image->data);
++    image->data = out;
++    return S_OK;
++}
++
++static HRESULT d2d_effect_apply_convolve_matrix(ID2D1Effect *effect, struct d2d_cpu_image *image)
++{
++    UINT32 size_x = 3, size_y = 3, border = D2D1_BORDER_MODE_SOFT;
++    float divisor = 1.0f, bias = 0.0f, *kernel;
++    D2D_VECTOR_2F offset = {0.0f, 0.0f};
++    BOOL preserve_alpha = FALSE;
++    HRESULT hr;
++
++    ID2D1Effect_GetValue(effect, 2, D2D1_PROPERTY_TYPE_UINT32, (BYTE *)&size_x, sizeof(size_x));
++    ID2D1Effect_GetValue(effect, 3, D2D1_PROPERTY_TYPE_UINT32, (BYTE *)&size_y, sizeof(size_y));
++    ID2D1Effect_GetValue(effect, 5, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&divisor, sizeof(divisor));
++    ID2D1Effect_GetValue(effect, 6, D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&bias, sizeof(bias));
++    ID2D1Effect_GetValue(effect, 7, D2D1_PROPERTY_TYPE_VECTOR2, (BYTE *)&offset, sizeof(offset));
++    ID2D1Effect_GetValue(effect, 8, D2D1_PROPERTY_TYPE_BOOL, (BYTE *)&preserve_alpha, sizeof(preserve_alpha));
++    ID2D1Effect_GetValue(effect, 9, D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&border, sizeof(border));
++    if (preserve_alpha)
++        FIXME("Ignoring PreserveAlpha.\n");
++
++    if (!size_x || !size_y || size_x * size_y > 1024)
++        return E_INVALIDARG;
++    if (!(kernel = calloc(size_x * size_y, sizeof(*kernel))))
++        return E_OUTOFMEMORY;
++    if (SUCCEEDED(hr = ID2D1Effect_GetValue(effect, 4, D2D1_PROPERTY_TYPE_BLOB, (BYTE *)kernel,
++            size_x * size_y * sizeof(*kernel))))
++    {
++        TRACE("Convolve %ux%u, %ux%u, divisor %.8e, bias %.8e.\n", image->size.width, image->size.height,
++                size_x, size_y, divisor, bias);
++        hr = d2d_cpu_image_convolve(image, kernel, size_x, size_y, size_x / 2 + (int)offset.x,
++                size_y / 2 + (int)offset.y, divisor, bias, border == D2D1_BORDER_MODE_HARD);
++    }
++    free(kernel);
++    return hr;
++}
++
++/* Renders an image (a bitmap, or a supported built-in effect applied to one)
++ * on the CPU. The result covers the bounds of the input bitmap. */
++static HRESULT d2d_device_context_render_image(struct d2d_device_context *context, ID2D1Image *image,
++        struct d2d_cpu_image *out)
++{
++    ID2D1Bitmap *bitmap;
++    ID2D1Effect *effect;
++    ID2D1Image *input;
++    UINT32 border;
++    float sigma;
++    CLSID clsid;
++    HRESULT hr;
++
++    memset(out, 0, sizeof(*out));
++
++    if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
++    {
++        hr = d2d_device_context_read_bitmap(context, bitmap, out);
++        ID2D1Bitmap_Release(bitmap);
++        return hr;
++    }
++
++    if (FAILED(ID2D1Image_QueryInterface(image, &IID_ID2D1Effect, (void **)&effect)))
++        return E_NOTIMPL;
++
++    if (FAILED(hr = ID2D1Effect_GetValue(effect, D2D1_PROPERTY_CLSID, D2D1_PROPERTY_TYPE_CLSID,
++            (BYTE *)&clsid, sizeof(clsid))))
++        goto done;
++
++    if (!IsEqualGUID(&clsid, &CLSID_D2D1GaussianBlur) && !IsEqualGUID(&clsid, &CLSID_D2D1ConvolveMatrix))
++    {
++        FIXME("Unhandled effect %s.\n", debugstr_guid(&clsid));
++        hr = E_NOTIMPL;
++        goto done;
++    }
++
++    ID2D1Effect_GetInput(effect, 0, &input);
++    if (!input)
++    {
++        hr = E_INVALIDARG;
++        goto done;
++    }
++    hr = d2d_device_context_render_image(context, input, out);
++    ID2D1Image_Release(input);
++    if (FAILED(hr))
++        goto done;
++
++    if (IsEqualGUID(&clsid, &CLSID_D2D1ConvolveMatrix))
++    {
++        if (FAILED(hr = d2d_effect_apply_convolve_matrix(effect, out)))
++            d2d_cpu_image_cleanup(out);
++        goto done;
++    }
++
++    if (FAILED(ID2D1Effect_GetValue(effect, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
++            D2D1_PROPERTY_TYPE_FLOAT, (BYTE *)&sigma, sizeof(sigma))))
++        sigma = 3.0f;
++    if (FAILED(ID2D1Effect_GetValue(effect, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
++            D2D1_PROPERTY_TYPE_ENUM, (BYTE *)&border, sizeof(border))))
++        border = D2D1_BORDER_MODE_SOFT;
++    /* The standard deviation is in DIPs. */
++    sigma *= (out->dpi_x ? out->dpi_x : context->desc.dpiX) / 96.0f;
++    TRACE("Gaussian blur, %ux%u, sigma %.8e, border %u.\n", out->size.width, out->size.height, sigma, border);
++    if (FAILED(hr = d2d_cpu_image_gaussian_blur(out, sigma, border == D2D1_BORDER_MODE_HARD)))
++        d2d_cpu_image_cleanup(out);
++
++done:
++    ID2D1Effect_Release(effect);
++    return hr;
++}
++
++/* D2D1_COMPOSITE_MODE_SOURCE_COPY: clear the destination first, then draw
++ * normally. With premultiplied alpha that is the same as copying. */
++static void d2d_device_context_clear_image_destination(struct d2d_device_context *context,
++        const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_SIZE_U pixel_size,
++        float dpi_x, float dpi_y)
++{
++    D2D1_RECT_F rect;
++
++    if (image_rect)
++    {
++        rect = *image_rect;
++    }
++    else
++    {
++        rect.left = rect.top = 0.0f;
++        rect.right = pixel_size.width * 96.0f / (dpi_x ? dpi_x : 96.0f);
++        rect.bottom = pixel_size.height * 96.0f / (dpi_y ? dpi_y : 96.0f);
++    }
++    rect.right -= rect.left;
++    rect.bottom -= rect.top;
++    rect.left = target_offset ? target_offset->x : 0.0f;
++    rect.top = target_offset ? target_offset->y : 0.0f;
++    rect.right += rect.left;
++    rect.bottom += rect.top;
++
++    ID2D1DeviceContext6_PushAxisAlignedClip(&context->ID2D1DeviceContext6_iface, &rect, D2D1_ANTIALIAS_MODE_ALIASED);
++    ID2D1DeviceContext6_Clear(&context->ID2D1DeviceContext6_iface, NULL);
++    ID2D1DeviceContext6_PopAxisAlignedClip(&context->ID2D1DeviceContext6_iface);
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *iface, ID2D1Image *image,
+         const D2D1_POINT_2F *target_offset, const D2D1_RECT_F *image_rect, D2D1_INTERPOLATION_MODE interpolation_mode,
+         D2D1_COMPOSITE_MODE composite_mode)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    struct d2d_cpu_image rendered;
+     ID2D1Bitmap *bitmap;
+ 
+     TRACE("iface %p, image %p, target_offset %s, image_rect %s, interpolation_mode %#x, composite_mode %#x.\n",
+@@ -2963,17 +3301,47 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawImage(ID2D1DeviceContext6 *
+         return;
+     }
+ 
+-    if (composite_mode != D2D1_COMPOSITE_MODE_SOURCE_OVER)
++    if (composite_mode != D2D1_COMPOSITE_MODE_SOURCE_OVER && composite_mode != D2D1_COMPOSITE_MODE_SOURCE_COPY)
+         FIXME("Unhandled composite mode %#x.\n", composite_mode);
+ 
+     if (SUCCEEDED(ID2D1Image_QueryInterface(image, &IID_ID2D1Bitmap, (void **)&bitmap)))
+     {
++        struct d2d_bitmap *bitmap_impl = unsafe_impl_from_ID2D1Bitmap(bitmap);
++
++        if (composite_mode == D2D1_COMPOSITE_MODE_SOURCE_COPY && bitmap_impl)
++            d2d_device_context_clear_image_destination(context, target_offset, image_rect,
++                    bitmap_impl->pixel_size, bitmap_impl->dpi_x, bitmap_impl->dpi_y);
+         d2d_device_context_draw_bitmap(context, bitmap, NULL, 1.0f, interpolation_mode, image_rect, target_offset, NULL);
+ 
+         ID2D1Bitmap_Release(bitmap);
+         return;
+     }
+ 
++    /* Effects: render them on the CPU, then draw the result as a bitmap. */
++    if (SUCCEEDED(d2d_device_context_render_image(context, image, &rendered)))
++    {
++        D2D1_BITMAP_PROPERTIES1 desc;
++        ID2D1Bitmap1 *result;
++
++        desc.pixelFormat = rendered.format;
++        desc.dpiX = rendered.dpi_x;
++        desc.dpiY = rendered.dpi_y;
++        desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
++        desc.colorContext = NULL;
++        if (SUCCEEDED(ID2D1DeviceContext6_CreateBitmap(iface, rendered.size, rendered.data,
++                rendered.size.width * rendered.bpp, &desc, &result)))
++        {
++            if (composite_mode == D2D1_COMPOSITE_MODE_SOURCE_COPY)
++                d2d_device_context_clear_image_destination(context, target_offset, image_rect,
++                        rendered.size, rendered.dpi_x, rendered.dpi_y);
++            d2d_device_context_draw_bitmap(context, (ID2D1Bitmap *)result, NULL, 1.0f,
++                    interpolation_mode, image_rect, target_offset, NULL);
++            ID2D1Bitmap1_Release(result);
++        }
++        d2d_cpu_image_cleanup(&rendered);
++        return;
++    }
++
+     FIXME("Unhandled image %p.\n", image);
+ }
+ 
+-- 
+2.56.1
+

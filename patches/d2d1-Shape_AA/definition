@@ -1,0 +1,4 @@
+Depends: d2d1-Stroke_Joins
+Depends: d2d1-Effects_CPU
+Depends: d2d1-Gradient_Premultiply
+Fixes: JUCE 7/8 applications draw shapes with jagged edges: per-primitive antialiasing is not implemented

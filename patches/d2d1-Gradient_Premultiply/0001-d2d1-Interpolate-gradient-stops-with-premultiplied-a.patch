@@ -1,0 +1,47 @@
+From ffd2c64692a64ac80d63fdbdce045afe9828cbca Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 05/17] d2d1: Interpolate gradient stops with premultiplied
+ alpha.
+
+Gradient stops are uploaded with straight alpha, and sample_gradient()
+interpolated and returned them unchanged. The rest of the pixel shader
+and the blend state expect premultiplied colours, so a stop that fades
+to transparent kept its full colour and was added to whatever was
+underneath. A blue radial "glow" fading to alpha 0 is drawn as a solid
+blue disc.
+
+Premultiply the stops when sampling them, so the result is premultiplied
+and interpolation happens in premultiplied space.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/d2d1/device.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 0fae718ed93..70936cc10ab 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -4247,7 +4247,10 @@ static const char shape_ps_code[] =
+     "    uint i;\n"
+     "\n"
+     "    p_low = gradient.Load(0).x;\n"
++    "    /* Stops are stored with straight alpha; like Direct2D's\n"
++    "     * D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, interpolate premultiplied. */\n"
+     "    c_low = gradient.Load(1);\n"
++    "    c_low.rgb *= c_low.a;\n"
+     "    c_high = c_low;\n"
+     "\n"
+     "    if (position < p_low)\n"
+@@ -4258,6 +4261,7 @@ static const char shape_ps_code[] =
+     "    {\n"
+     "        p_high = gradient.Load(i * 2).x;\n"
+     "        c_high = gradient.Load(i * 2 + 1);\n"
++    "        c_high.rgb *= c_high.a;\n"
+     "\n"
+     "        if (position >= p_low && position <= p_high)\n"
+     "            return lerp(c_low, c_high, (position - p_low) / (p_high - p_low));\n"
+-- 
+2.56.1
+

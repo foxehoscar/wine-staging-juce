@@ -1,0 +1,225 @@
+From f570b5197de9fc03ff1af7caa81106f4df7cfb0f Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 17/17] dcomp: Reuse readback storage for single swap-chain
+ visuals.
+
+For a visual whose only content is a BGRA swap chain, keep the staging
+texture and DIB section between frames instead of creating them for
+every composite, copy the frame under the wined3d lock, and blend it to
+the window outside it. Skip compositing when no Present() happened
+since the last copy, but recopy at least every 250 ms so that exposed
+areas recover. Fall back to 60 Hz if the refresh rate is unknown.
+
+Written with OpenAI Codex.
+---
+ dlls/dcomp/dcomp_private.h |  10 ++++
+ dlls/dcomp/device.c        | 112 +++++++++++++++++++++++++++++++++++--
+ dlls/dcomp/visual.c        |   2 +
+ 3 files changed, 119 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index ad41d9d3630..5ddf260f266 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -76,6 +76,14 @@ struct composition_target
+ struct composition_visual
+ {
+     IDCompositionVisualUnknown IDCompositionVisualUnknown_iface;
++    ID3D11Texture2D *readback;
++    HDC memory_dc;
++    HBITMAP dib;
++    HWND last_hwnd;
++    void *bits;
++    UINT width, height, serial;
++    DWORD last_copy;
++    BOOL valid;
+     ID2D1GdiInteropRenderTarget *interop;
+     ID2D1DeviceContext *device_context;
+     IUnknown *content;
+@@ -94,6 +102,8 @@ struct composition_visual
+     LONG ref;
+ };
+ 
++void dcomp_reset_readback(struct composition_visual *visual);
++
+ static inline struct composition_device *impl_from_IDCompositionDevice(IDCompositionDevice *iface)
+ {
+     return CONTAINING_RECORD(iface, struct composition_device, IDCompositionDevice_iface);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 286f776c2e3..16fa5578fdb 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -610,6 +610,98 @@ static struct composition_visual * shared_visual_target_get_root(HANDLE shared_v
+ /* Must match dlls/dxgi/swapchain.c. */
+ static const GUID dxgi_composition_snapshot_guid = {0x6f1c2a4f,0x2b0d,0x4c71,{0x9a,0x31,0x5e,0x8d,0x40,0x77,0x12,0xc3}};
+ 
++/* Reuse readback storage for a single swap-chain visual. Never cache the
++ * swap-chain buffer itself: ResizeBuffers needs all its references gone. */
++void dcomp_reset_readback(struct composition_visual *v)
++{
++    if (v->readback) ID3D11Texture2D_Release(v->readback);
++    if (v->memory_dc) DeleteDC(v->memory_dc);
++    if (v->dib) DeleteObject(v->dib);
++    v->readback = NULL;
++    v->memory_dc = NULL;
++    v->dib = NULL;
++    v->valid = FALSE;
++}
++
++static BOOL composite_snapshot(const struct composition_target *target, struct composition_visual *v,
++        IDXGISurface *surface, UINT serial)
++{
++    ID3D11Texture2D *src = NULL;
++    ID3D11Device *device = NULL;
++    ID3D11DeviceContext *ctx = NULL;
++    ID3D11Multithread *lock = NULL;
++    D3D11_TEXTURE2D_DESC desc;
++    D3D11_MAPPED_SUBRESOURCE map;
++    BITMAPINFO info = {0};
++    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
++    DWORD flags = DCX_USESTYLE | DCX_CACHE;
++    BOOL ok = FALSE;
++    HDC dc;
++    UINT y;
++
++    if (FAILED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Texture2D, (void **)&src))) return FALSE;
++    ID3D11Texture2D_GetDesc(src, &desc);
++    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1
++            || desc.MipLevels != 1 || desc.ArraySize != 1) goto done;
++    ID3D11Texture2D_GetDevice(src, &device);
++    if (!v->readback || v->width != desc.Width || v->height != desc.Height)
++    {
++        dcomp_reset_readback(v);
++        desc.Usage = D3D11_USAGE_STAGING;
++        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++        desc.BindFlags = desc.MiscFlags = 0;
++        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++        info.bmiHeader.biWidth = desc.Width;
++        info.bmiHeader.biHeight = -(LONG)desc.Height;
++        info.bmiHeader.biPlanes = 1;
++        info.bmiHeader.biBitCount = 32;
++        if (FAILED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &v->readback))
++                || !(v->memory_dc = CreateCompatibleDC(NULL))
++                || !(v->dib = CreateDIBSection(v->memory_dc, &info, DIB_RGB_COLORS, &v->bits, NULL, 0))
++                || !SelectObject(v->memory_dc, v->dib))
++        {
++            dcomp_reset_readback(v);
++            goto done;
++        }
++        v->width = desc.Width;
++        v->height = desc.Height;
++    }
++
++    ID3D11Device_GetImmediateContext(device, &ctx);
++    if (FAILED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11Multithread, (void **)&lock))) goto done;
++    ID3D11Multithread_Enter(lock);
++    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)v->readback, (ID3D11Resource *)src);
++    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)v->readback, 0, D3D11_MAP_READ, 0, &map)))
++    {
++        for (y = 0; y < desc.Height; ++y)
++            memcpy((BYTE *)v->bits + y * desc.Width * 4, (BYTE *)map.pData + y * map.RowPitch, desc.Width * 4);
++        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)v->readback, 0);
++        ok = TRUE;
++    }
++    ID3D11Multithread_Leave(lock);
++    if (!ok) goto done;
++
++    /* Keep slow window operations outside the wined3d lock. */
++    if (!target->topmost) flags |= DCX_CLIPCHILDREN;
++    dc = GetDCEx(target->hwnd, 0, flags);
++    ok = dc && GdiAlphaBlend(dc, 0, 0, v->width, v->height, v->memory_dc,
++            0, 0, v->width, v->height, blend);
++    if (dc) ReleaseDC(target->hwnd, dc);
++    if (ok)
++    {
++        v->serial = serial;
++        v->last_copy = GetTickCount();
++        v->valid = TRUE;
++        v->last_hwnd = target->hwnd;
++    }
++done:
++    if (lock) ID3D11Multithread_Release(lock);
++    if (ctx) ID3D11DeviceContext_Release(ctx);
++    if (device) ID3D11Device_Release(device);
++    ID3D11Texture2D_Release(src);
++    return ok;
++}
++
+ static HRESULT do_composite(const struct composition_target *target, struct composition_visual *visual)
+ {
+     struct composition_visual *child_visual;
+@@ -630,7 +722,8 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+     {
+         if (IsEqualGUID(&visual->content_iid, &IID_IDXGISwapChain1))
+         {
+-            DXGI_SWAP_CHAIN_DESC swapchain_desc;
++            BOOL single = !visual->parent && !visual->shared_visual_handle && list_empty(&visual->child_visuals);
++            UINT serial = 0;
+             IDXGISwapChain1 *swapchain;
+ 
+             hr = IUnknown_QueryInterface(visual->content, &IID_IDXGISwapChain1, (void **)&swapchain);
+@@ -640,13 +733,16 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+                 return hr;
+             }
+ 
+-            hr = IDXGISwapChain1_GetDesc(swapchain, &swapchain_desc);
+-            if (FAILED(hr))
++            if (single && FAILED(IDXGISwapChain1_GetLastPresentCount(swapchain, &serial)))
++                single = FALSE;
++            /* Allow periodic recovery after an expose with no Present. */
++            if (single && visual->valid && visual->last_hwnd == target->hwnd
++                    && visual->serial == serial && GetTickCount() - visual->last_copy < 250)
+             {
+-                ERR("Failed to get the swapchain description, hr %#lx.\n", hr);
+                 IDXGISwapChain1_Release(swapchain);
+-                return hr;
++                goto children;
+             }
++            visual->valid = FALSE;
+ 
+             /* Composite the copy dxgi makes at every Present(), i.e. the last completed
+              * frame, instead of the back buffer the application may be drawing into. */
+@@ -665,6 +761,11 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+                 ERR("Failed to get the swapchain snapshot surface, hr %#lx.\n", hr);
+                 return hr;
+             }
++            if (single && composite_snapshot(target, visual, dxgi_surface, serial))
++            {
++                IDXGISurface_Release(dxgi_surface);
++                goto children;
++            }
+         }
+         else if (IsEqualGUID(&visual->content_iid, &IID_IDCompositionSurface))
+         {
+@@ -724,6 +825,7 @@ static DWORD WINAPI composite_thread_proc(void *iface)
+     /* TODO: Implement and use D3DKMTWaitForVerticalBlankEvent() */
+     hdc = GetDC(0);
+     frequency = GetDeviceCaps(hdc, VREFRESH);
++    if (frequency <= 1 || frequency > 1000) frequency = 60;
+     refresh_period = 1000 / frequency;
+     ReleaseDC(0, hdc);
+ 
+diff --git a/dlls/dcomp/visual.c b/dlls/dcomp/visual.c
+index c4ff363d186..e667e5d1fd9 100644
+--- a/dlls/dcomp/visual.c
++++ b/dlls/dcomp/visual.c
+@@ -86,6 +86,7 @@ static ULONG STDMETHODCALLTYPE visual_Release(IDCompositionVisualUnknown *iface)
+             child->parent = NULL;
+         }
+         dcomp_unlock();
++        dcomp_reset_readback(visual);
+         free(visual);
+     }
+ 
+@@ -290,6 +291,7 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisualUnknown *i
+         }
+     }
+ 
++    dcomp_reset_readback(visual);
+     if (visual->interop)
+     {
+         ID2D1GdiInteropRenderTarget_Release(visual->interop);
+-- 
+2.56.1
+

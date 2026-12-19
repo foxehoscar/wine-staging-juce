@@ -1,0 +1,2 @@
+Fixes: JUCE 8 plugins (SuperClassic) draw bars and spikes past the corners of stroked shapes: outline joins overshoot and ignore the miter limit
+Depends: d2d1-Layers

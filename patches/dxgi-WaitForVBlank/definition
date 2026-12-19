@@ -1,0 +1,1 @@
+Fixes: [56799] JUCE 7/8 applications (reFX Cloud, Nexus 5) never show their window: IDXGIOutput::WaitForVBlank is a stub

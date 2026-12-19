@@ -1,0 +1,74 @@
+From 7c1048630d53d476dfdbc91ffd3f06a416b7ec29 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 04/17] dcomp: Composite the last presented frame of
+ composition swapchains.
+
+Use the snapshot dxgi keeps of the last presented frame instead of the
+swapchain's back buffer, which the application may be drawing into.
+Nothing is composited for a swapchain until it has presented once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/dcomp/device.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 6e047ff286f..286f776c2e3 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -607,11 +607,16 @@ static struct composition_visual * shared_visual_target_get_root(HANDLE shared_v
+     return visual;
+ }
+ 
++/* Must match dlls/dxgi/swapchain.c. */
++static const GUID dxgi_composition_snapshot_guid = {0x6f1c2a4f,0x2b0d,0x4c71,{0x9a,0x31,0x5e,0x8d,0x40,0x77,0x12,0xc3}};
++
+ static HRESULT do_composite(const struct composition_target *target, struct composition_visual *visual)
+ {
+     struct composition_visual *child_visual;
+     IDXGISurface *dxgi_surface;
++    IUnknown *snapshot;
+     HRESULT hr;
++    UINT size;
+ 
+     if (visual->shared_visual_handle)
+     {
+@@ -643,14 +648,21 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+                 return hr;
+             }
+ 
+-            /* The front buffer is the last back buffer because the composition swapchain must
+-                     * be created with DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL */
+-            hr = IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_IDXGISurface,
+-                                           (void **)&dxgi_surface);
++            /* Composite the copy dxgi makes at every Present(), i.e. the last completed
++             * frame, instead of the back buffer the application may be drawing into. */
++            size = sizeof(snapshot);
++            hr = IDXGISwapChain1_GetPrivateData(swapchain, &dxgi_composition_snapshot_guid, &size, &snapshot);
+             IDXGISwapChain1_Release(swapchain);
+             if (FAILED(hr))
+             {
+-                ERR("Failed to get the swapchain front buffer, hr %#lx.\n", hr);
++                TRACE("Nothing presented yet.\n");
++                goto children;
++            }
++            hr = IUnknown_QueryInterface(snapshot, &IID_IDXGISurface, (void **)&dxgi_surface);
++            IUnknown_Release(snapshot);
++            if (FAILED(hr))
++            {
++                ERR("Failed to get the swapchain snapshot surface, hr %#lx.\n", hr);
+                 return hr;
+             }
+         }
+@@ -691,6 +703,7 @@ static HRESULT do_composite(const struct composition_target *target, struct comp
+         IDXGISurface_Release(dxgi_surface);
+     }
+ 
++children:
+     LIST_FOR_EACH_ENTRY(child_visual, &visual->child_visuals, struct composition_visual, entry)
+     {
+         do_composite(target, child_visual);
+-- 
+2.56.1
+

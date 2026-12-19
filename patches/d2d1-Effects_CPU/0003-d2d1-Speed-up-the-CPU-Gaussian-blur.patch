@@ -1,0 +1,82 @@
+From 1f94fc5d6a751f7e53f0a65f80360f3a8c781a19 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 14/17] d2d1: Speed up the CPU Gaussian blur.
+
+Pad each row or column once and walk the kernel taps over contiguous
+channels, instead of checking the line boundaries for every sample.
+The tap order and rounding are unchanged, so the output is the same.
+
+Written with OpenAI Codex.
+---
+ dlls/d2d1/device.c | 38 ++++++++++++++++++++------------------
+ 1 file changed, 20 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index b0db8c0c459..5bfc6089faa 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -3015,32 +3015,34 @@ static HRESULT d2d_device_context_read_bitmap(struct d2d_device_context *context
+     return hr;
+ }
+ 
+-/* Blurs one line of "count" pixels, "stride" bytes apart, of "bpp" interleaved
+- * channels. Pixels outside the line are transparent (soft border) or the edge
+- * pixel (hard border). */
++/* Stage one padded row or column at a time. Each tap now walks contiguous
++ * channels with no per-sample boundary checks, including on the vertical
++ * pass. Preserve the original tap order and rounding after each pass. */
+ static void d2d_blur_line(BYTE *line, unsigned int count, unsigned int stride, unsigned int bpp,
+         const float *kernel, int radius, BOOL hard, float *tmp)
+ {
+-    int i, k, j, c;
++    unsigned int i, c, k, n = count * bpp;
++    float *src = tmp + n;
+ 
+     for (i = 0; i < count; ++i)
+-    {
+         for (c = 0; c < bpp; ++c)
+-            tmp[i * bpp + c] = 0.0f;
+-        for (k = -radius; k <= radius; ++k)
++            src[(i + radius) * bpp + c] = line[i * stride + c];
++    for (i = 0; i < radius; ++i)
++        for (c = 0; c < bpp; ++c)
+         {
+-            j = i + k;
+-            if (j < 0 || j >= (int)count)
+-            {
+-                if (!hard)
+-                    continue;
+-                j = j < 0 ? 0 : count - 1;
+-            }
+-            for (c = 0; c < bpp; ++c)
+-                tmp[i * bpp + c] += kernel[k + radius] * line[j * stride + c];
++            src[i * bpp + c] = hard ? line[c] : 0;
++            src[(radius + count + i) * bpp + c] = hard ? line[(count - 1) * stride + c] : 0;
+         }
+-    }
+ 
++    memset(tmp, 0, n * sizeof(*tmp));
++    for (k = 0; k <= 2 * radius; ++k)
++    {
++        const float *p = src + k * bpp;
++        float weight = kernel[k];
++
++        for (i = 0; i < n; ++i)
++            tmp[i] += weight * p[i];
++    }
+     for (i = 0; i < count; ++i)
+         for (c = 0; c < bpp; ++c)
+             line[i * stride + c] = min(255.0f, tmp[i * bpp + c] + 0.5f);
+@@ -3058,7 +3060,7 @@ static HRESULT d2d_cpu_image_gaussian_blur(struct d2d_cpu_image *image, float si
+     radius = min((int)ceilf(3.0f * sigma), 256);
+     if (!(kernel = malloc((2 * radius + 1) * sizeof(*kernel))))
+         return E_OUTOFMEMORY;
+-    if (!(tmp = malloc(max(w, h) * bpp * sizeof(*tmp))))
++    if (!(tmp = malloc(2 * ((size_t)max(w, h) + radius) * bpp * sizeof(*tmp))))
+     {
+         free(kernel);
+         return E_OUTOFMEMORY;
+-- 
+2.56.1
+

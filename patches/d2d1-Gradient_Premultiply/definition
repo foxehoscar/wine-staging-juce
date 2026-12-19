@@ -1,0 +1,1 @@
+Fixes: JUCE 8 plugins (SuperClassic) draw soft glows as solid discs: gradients that fade to transparent keep their full colour

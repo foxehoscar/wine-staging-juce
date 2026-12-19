@@ -1,0 +1,1 @@
+Fixes: reFX Rippler freezes when opening its library: ID2D1GeometrySink::Close() never returns for straight lines drawn as beziers

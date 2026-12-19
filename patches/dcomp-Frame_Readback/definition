@@ -1,0 +1,2 @@
+Depends: dcomp-DCompositionCreateDevice2
+Fixes: Compositing JUCE 8 windows allocates a staging texture and DIB for every frame

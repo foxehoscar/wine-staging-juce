@@ -1,0 +1,526 @@
+From fd2672e25d03fc24dccac754eb11a582eac7b211 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 15/17] d2d1: Antialias filled and stroked geometry with
+ coverage masks.
+
+Wine draws every shape with hard edges: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+the default, was accepted and ignored. For source-over solid and gradient
+brushes on bitmap targets, flatten the geometry (strokes as the union of
+segment quads and miter or bevel joins), rasterise it on the CPU with
+eight samples per pixel vertically and eighth-pixel horizontal
+precision, and draw the brush through the resulting A8 mask. Shapes
+whose edges all lie on pixel boundaries are drawn as before. Masks up to
+64K pixels are cached per device context, keyed by their edges.
+
+Set WINE_D2D_AA=0 to turn it off.
+
+Written with OpenAI Codex.
+---
+ dlls/d2d1/d2d1_private.h |  10 +
+ dlls/d2d1/device.c       | 440 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 448 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 4ef58152e3a..8ee4e9dbc34 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -233,6 +233,16 @@ struct d2d_device_context
+         D2D1_RECT_F content_bounds;
+         float opacity;
+     } *layers;
++    struct d2d_aa_entry
++    {
++        ID2D1BitmapBrush *mask;
++        void *edges;
++        size_t count;
++        D2D1_RECT_F box;
++        float sx, sy;
++        BOOL winding;
++    } aa_cache[192];
++    unsigned int aa_next;
+     float miter_limit; /* For the current DrawGeometry(); 0 means the default. */
+     size_t layers_size;
+     size_t layer_count;
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 5bfc6089faa..5e509f9865b 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -289,6 +289,11 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
+         d2d_clip_stack_cleanup(&context->clip_stack);
+         d2d_device_context_reset_layers(context);
+         free(context->layers);
++        for (i = 0; i < ARRAY_SIZE(context->aa_cache); ++i)
++        {
++            if (context->aa_cache[i].mask) ID2D1BitmapBrush_Release(context->aa_cache[i].mask);
++            free(context->aa_cache[i].edges);
++        }
+         IDWriteRenderingParams_Release(context->default_text_rendering_params);
+         if (context->text_rendering_params)
+             IDWriteRenderingParams_Release(context->text_rendering_params);
+@@ -994,6 +999,9 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
+     }
+ }
+ 
++static BOOL d2d_try_aa(struct d2d_device_context *context, ID2D1Geometry *geometry,
++        struct d2d_brush *brush, float width);
++
+ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext6 *iface,
+         ID2D1Geometry *geometry, ID2D1Brush *brush, float stroke_width, ID2D1StrokeStyle *stroke_style)
+ {
+@@ -1040,7 +1048,8 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
+             context->miter_limit = 1.0f;
+     }
+ 
+-    d2d_device_context_draw_geometry(context, geometry_impl, brush_impl, stroke_width);
++    if (!(stroke_width > 0) || !d2d_try_aa(context, geometry, brush_impl, stroke_width))
++        d2d_device_context_draw_geometry(context, geometry_impl, brush_impl, stroke_width);
+     context->miter_limit = 0.0f;
+ }
+ 
+@@ -1139,6 +1148,433 @@ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_t
+     }
+ }
+ 
++/* Rasterise only the shape's bounding box. Accumulate coverage before
++ * blending so adjacent edges and overlapping parts of a stroke have no seams. */
++struct aa_edge
++{
++    float x, y, dx, bottom;
++    int winding;
++};
++
++struct aa_sink
++{
++    ID2D1SimplifiedGeometrySink iface;
++    D2D1_MATRIX_3X2_F matrix;
++    D2D1_POINT_2F first, last, normal, initial;
++    struct aa_edge *edges;
++    size_t count, capacity;
++    float radius, limit, tolerance;
++    BOOL winding, skip, failed, started, fractional;
++    D2D1_RECT_F bounds;
++};
++
++static void aa_edge(struct aa_sink *s, D2D1_POINT_2F a, D2D1_POINT_2F b)
++{
++    struct aa_edge *e;
++    D2D1_POINT_2F p, q;
++    int direction = 1;
++
++    d2d_point_transform(&p, &s->matrix, a.x, a.y);
++    d2d_point_transform(&q, &s->matrix, b.x, b.y);
++    if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(q.x) || !isfinite(q.y))
++        s->failed = TRUE;
++    if (p.y == q.y || s->failed) return;
++    if (p.x != q.x || floorf(p.x) != p.x || floorf(p.y) != p.y || floorf(q.y) != q.y)
++        s->fractional = TRUE;
++    if (p.y > q.y)
++    {
++        a = q;
++        q = p;
++        p = a;
++        direction = -1;
++    }
++    if (s->count >= 32768 || !d2d_array_reserve((void **)&s->edges, &s->capacity,
++            s->count + 1, sizeof(*e)))
++    {
++        s->failed = TRUE;
++        return;
++    }
++    e = &s->edges[s->count++];
++    e->x = p.x;
++    e->y = p.y;
++    e->bottom = q.y;
++    e->dx = (q.x - p.x) / (q.y - p.y);
++    e->winding = direction;
++    if (!isfinite(e->dx) || !isfinite(p.y) || !isfinite(q.y)) s->failed = TRUE;
++    s->bounds.left = min(s->bounds.left, min(p.x, q.x));
++    s->bounds.right = max(s->bounds.right, max(p.x, q.x));
++    s->bounds.top = min(s->bounds.top, p.y);
++    s->bounds.bottom = max(s->bounds.bottom, q.y);
++}
++
++static D2D1_POINT_2F aa_offset(D2D1_POINT_2F a, D2D1_POINT_2F b, float k)
++{
++    D2D1_POINT_2F p = {a.x + b.x * k, a.y + b.y * k};
++    return p;
++}
++
++/* Close the outside wedge with a miter or a bevel. Keep all stroke
++ * polygons oriented alike for nonzero winding at intersections. */
++static void aa_join(struct aa_sink *s, D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b)
++{
++    float cross = a.x * b.y - a.y * b.x;
++    float d = 1 + a.x * b.x + a.y * b.y;
++    D2D1_POINT_2F u, v, m;
++
++    if (!cross) return;
++    u = aa_offset(p, cross > 0 ? a : b, cross > 0 ? -s->radius : s->radius);
++    v = aa_offset(p, cross > 0 ? b : a, cross > 0 ? -s->radius : s->radius);
++    aa_edge(s, p, u);
++    if (d > 0 && d * s->limit * s->limit >= 2)
++    {
++        m = aa_offset(p, aa_offset(a, b, 1), (cross > 0 ? -s->radius : s->radius) / d);
++        aa_edge(s, u, m);
++        aa_edge(s, m, v);
++    }
++    else aa_edge(s, u, v);
++    aa_edge(s, v, p);
++}
++
++static void aa_line(struct aa_sink *s, D2D1_POINT_2F b)
++{
++    D2D1_POINT_2F a = s->last, n, p, q, r, t;
++    float length;
++    if (s->failed || s->skip) return;
++    if (!s->radius) aa_edge(s, a, b);
++    else
++    {
++        length = hypotf(b.x - a.x, b.y - a.y);
++        if (!length) return;
++        n.x = (a.y - b.y) / length;
++        n.y = (b.x - a.x) / length;
++        if (s->started) aa_join(s, a, s->normal, n);
++        else s->initial = n;
++        s->normal = n;
++        s->started = TRUE;
++        p = aa_offset(a, n, -s->radius);
++        q = aa_offset(b, n, -s->radius);
++        r = aa_offset(b, n, s->radius);
++        t = aa_offset(a, n, s->radius);
++        aa_edge(s, p, q);
++        aa_edge(s, q, r);
++        aa_edge(s, r, t);
++        aa_edge(s, t, p);
++    }
++    s->last = b;
++}
++
++static D2D1_POINT_2F aa_mid(D2D1_POINT_2F a, D2D1_POINT_2F b)
++{
++    D2D1_POINT_2F p = {a.x * .5f + b.x * .5f, a.y * .5f + b.y * .5f};
++    return p;
++}
++
++/* Test both second differences. A midpoint-only test loses inflections. */
++static void aa_cubic(struct aa_sink *s, D2D1_POINT_2F b, D2D1_POINT_2F c, D2D1_POINT_2F d, unsigned int depth)
++{
++    D2D1_POINT_2F a = s->last, ab, bc, cd, abc, bcd;
++    if (s->failed || s->skip) return;
++    if (!depth || (fabsf(a.x - 2*b.x + c.x) + fabsf(a.y - 2*b.y + c.y)
++            + fabsf(b.x - 2*c.x + d.x) + fabsf(b.y - 2*c.y + d.y) <= s->tolerance))
++    {
++        aa_line(s, d);
++        return;
++    }
++    ab = aa_mid(a, b);
++    bc = aa_mid(b, c);
++    cd = aa_mid(c, d);
++    abc = aa_mid(ab, bc);
++    bcd = aa_mid(bc, cd);
++    aa_cubic(s, ab, abc, aa_mid(abc, bcd), depth - 1);
++    aa_cubic(s, bcd, cd, d, depth - 1);
++}
++
++static HRESULT STDMETHODCALLTYPE aa_query(ID2D1SimplifiedGeometrySink *iface, REFIID iid, void **out)
++{
++    *out = NULL;
++    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID2D1SimplifiedGeometrySink))
++        return E_NOINTERFACE;
++    *out = iface;
++    return S_OK;
++}
++
++static ULONG STDMETHODCALLTYPE aa_ref(ID2D1SimplifiedGeometrySink *iface) { return 1; }
++
++static void STDMETHODCALLTYPE aa_mode(ID2D1SimplifiedGeometrySink *iface, D2D1_FILL_MODE mode)
++{
++    ((struct aa_sink *)iface)->winding = mode == D2D1_FILL_MODE_WINDING;
++}
++
++static void STDMETHODCALLTYPE aa_flags(ID2D1SimplifiedGeometrySink *iface, D2D1_PATH_SEGMENT flags)
++{
++    struct aa_sink *s = (struct aa_sink *)iface;
++    if (s->radius && (flags & D2D1_PATH_SEGMENT_FORCE_UNSTROKED)) s->failed = TRUE;
++}
++
++static void STDMETHODCALLTYPE aa_begin(ID2D1SimplifiedGeometrySink *iface, D2D1_POINT_2F p, D2D1_FIGURE_BEGIN begin)
++{
++    struct aa_sink *s = (struct aa_sink *)iface;
++    s->skip = !s->radius && begin == D2D1_FIGURE_BEGIN_HOLLOW;
++    s->started = FALSE;
++    s->first = s->last = p;
++}
++
++static void STDMETHODCALLTYPE aa_lines(ID2D1SimplifiedGeometrySink *iface, const D2D1_POINT_2F *p, UINT32 count)
++{
++    while (count--) aa_line((struct aa_sink *)iface, *p++);
++}
++
++static void STDMETHODCALLTYPE aa_curves(ID2D1SimplifiedGeometrySink *iface, const D2D1_BEZIER_SEGMENT *b, UINT32 count)
++{
++    while (count--)
++    {
++        aa_cubic((struct aa_sink *)iface, b->point1, b->point2, b->point3, 12);
++        ++b;
++    }
++}
++
++static void STDMETHODCALLTYPE aa_end(ID2D1SimplifiedGeometrySink *iface, D2D1_FIGURE_END end)
++{
++    struct aa_sink *s = (struct aa_sink *)iface;
++    if (!s->radius || end == D2D1_FIGURE_END_CLOSED)
++    {
++        aa_line(s, s->first);
++        if (s->started) aa_join(s, s->first, s->normal, s->initial);
++    }
++}
++
++static HRESULT STDMETHODCALLTYPE aa_close(ID2D1SimplifiedGeometrySink *iface) { return S_OK; }
++
++static const ID2D1SimplifiedGeometrySinkVtbl aa_vtbl =
++{
++    aa_query, aa_ref, aa_ref, aa_mode, aa_flags, aa_begin, aa_lines, aa_curves, aa_end, aa_close
++};
++
++static int __cdecl aa_compare(const void *a, const void *b)
++{
++    float x = ((const struct aa_edge *)a)->y, y = ((const struct aa_edge *)b)->y;
++    return (x > y) - (x < y);
++}
++
++struct aa_crossing { float x; int winding; };
++
++/* Eight horizontal scanlines per pixel. Quantise the endpoints of each
++ * covered interval to eighths and count whole interior pixels in one step. */
++static BYTE *aa_mask(struct aa_sink *s, int left, int top, int width, int height)
++{
++    struct aa_crossing *hits;
++    struct aa_edge *e;
++    int row, start, end, winding, coverage = 0;
++    size_t i, j, first = 0, last = 0, n;
++    BYTE *data, *line;
++    float y, pos;
++    unsigned int budget = 8000000;
++
++    if (!(hits = malloc(s->count * sizeof(*hits)))) return NULL;
++    if (!(data = calloc(width + 1, height))) goto done;
++    qsort(s->edges, s->count, sizeof(*s->edges), aa_compare);
++    for (row = 0; row < height * 8; ++row)
++    {
++        y = top + (row + .5f) / 8;
++        while (last < s->count && s->edges[last].y <= y) ++last;
++        n = 0;
++        for (i = first; i < last; ++i)
++        {
++            e = &s->edges[i];
++            if (e->bottom <= y)
++            {
++                *e = s->edges[first++];
++                continue;
++            }
++            if (!--budget || n >= 1024) goto fallback;
++            pos = e->x + (y - e->y) * e->dx;
++            if (!isfinite(pos)) goto fallback;
++            for (j = n++; j && hits[j-1].x > pos; --j)
++            {
++                if (!--budget) goto fallback;
++                hits[j] = hits[j-1];
++            }
++            hits[j].x = pos;
++            hits[j].winding = e->winding;
++        }
++        winding = start = 0;
++        line = data + row / 8 * (width + 1);
++        for (i = 0; i < n; ++i)
++        {
++            end = (int)(min(max(hits[i].x - left, 0.0f), (float)width) * 8 + .5f);
++            if ((s->radius || s->winding) ? winding != 0 : winding % 2 != 0)
++            {
++                /* Difference events for a span, including fractional endpoints.
++                 * The extra sentinel byte handles the rightmost sample. */
++                if (start < end)
++                {
++                    line[start >> 3] += 8 - (start & 7);
++                    line[(start >> 3) + 1] += start & 7;
++                    line[end >> 3] -= 8 - (end & 7);
++                    if (end & 7) line[(end >> 3) + 1] -= end & 7;
++                }
++            }
++            winding += hits[i].winding;
++            start = end;
++        }
++    }
++    for (row = 0; row < height; ++row)
++    {
++        line = data + row * (width + 1);
++        coverage = 0;
++        for (i = 0; i < width; ++i)
++        {
++            coverage = (coverage + line[i]) & 255;
++            data[row * width + i] = (coverage * 255 + 32) / 64;
++        }
++    }
++    goto done;
++fallback:
++    free(data);
++    data = NULL;
++done:
++    free(hits);
++    return data;
++}
++
++static BOOL d2d_try_aa(struct d2d_device_context *context, ID2D1Geometry *geometry,
++        struct d2d_brush *brush, float width)
++{
++    ID2D1DeviceContext6 *iface = &context->ID2D1DeviceContext6_iface;
++    D2D1_MATRIX_3X2_F world = context->drawing_state.transform;
++    float sx = context->desc.dpiX / 96, sy = context->desc.dpiY / 96;
++    D2D1_BITMAP_PROPERTIES props = {{DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}};
++    D2D1_BRUSH_PROPERTIES bp;
++    D2D1_MATRIX_3X2_F quad = identity;
++    struct d2d_aa_entry *entry;
++    struct aa_edge *key = NULL;
++    unsigned int i;
++    struct d2d_brush *opacity;
++    ID2D1BitmapBrush *mask = NULL;
++    ID2D1Bitmap *bitmap = NULL;
++    struct aa_sink s = {0};
++    struct d2d_brush colour;
++    D2D1_SIZE_U size;
++    D2D1_RECT_F box;
++    char enabled[2];
++    int l, t, r, b;
++    BOOL ok = FALSE;
++    BYTE *data = NULL;
++
++    if (context->drawing_state.antialiasMode != D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
++            || context->drawing_state.primitiveBlend != D2D1_PRIMITIVE_BLEND_SOURCE_OVER
++            || context->target.type != D2D_TARGET_BITMAP || !brush || !(sx > 0 && sy > 0)
++            || brush->type >= D2D_BRUSH_TYPE_BITMAP
++            || (GetEnvironmentVariableA("WINE_D2D_AA", enabled, sizeof(enabled)) == 1 && enabled[0] == '0'))
++        return FALSE;
++
++    s.iface.lpVtbl = &aa_vtbl;
++    s.radius = width * .5f;
++    s.limit = context->miter_limit > 0 ? context->miter_limit : 10;
++    s.matrix = world;
++    s.matrix._11 *= sx;
++    s.matrix._21 *= sx;
++    s.matrix._31 *= sx;
++    s.matrix._12 *= sy;
++    s.matrix._22 *= sy;
++    s.matrix._32 *= sy;
++    s.tolerance = .25f / max(.001f, max(fabsf(s.matrix._11) + fabsf(s.matrix._12),
++            fabsf(s.matrix._21) + fabsf(s.matrix._22)));
++    s.bounds.left = context->pixel_size.width;
++    s.bounds.top = context->pixel_size.height;
++    if (FAILED(ID2D1Geometry_Simplify(geometry, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES,
++            NULL, s.tolerance, &s.iface)) || s.failed || !s.count || (!s.radius && !s.fractional))
++        goto done;
++
++    l = floorf(max(0.0f, s.bounds.left));
++    t = floorf(max(0.0f, s.bounds.top));
++    r = ceilf(min((float)context->pixel_size.width, s.bounds.right));
++    b = ceilf(min((float)context->pixel_size.height, s.bounds.bottom));
++    if (context->clip_stack.count)
++    {
++        const D2D1_RECT_F *clip = &context->clip_stack.stack[context->clip_stack.count - 1];
++
++        l = min((float)r, max((float)l, floorf(clip->left)));
++        t = min((float)b, max((float)t, floorf(clip->top)));
++        r = max((float)l, min((float)r, ceilf(clip->right)));
++        b = max((float)t, min((float)b, ceilf(clip->bottom)));
++    }
++    if (r <= l || b <= t || (r - l) * (double)(b - t) > 1048576) goto done;
++    d2d_size_set(&size, r - l, b - t);
++    /* Cache coverage only. The source colour, gradients and effect output
++     * can change every frame and must always be evaluated again. */
++    d2d_rect_set(&box, l / sx, t / sy, r / sx, b / sy);
++    if (s.count <= 1024 && size.width * size.height <= 65536)
++    {
++        for (i = 0; i < ARRAY_SIZE(context->aa_cache); ++i)
++        {
++            entry = &context->aa_cache[i];
++            if (entry->count == s.count && entry->winding == !!(s.radius || s.winding)
++                    && entry->sx == sx && entry->sy == sy && !memcmp(&entry->box, &box, sizeof(box))
++                    && !memcmp(entry->edges, s.edges, s.count * sizeof(*s.edges)))
++            {
++                mask = entry->mask;
++                ID2D1BitmapBrush_AddRef(mask);
++                goto draw;
++            }
++        }
++        if ((key = malloc(s.count * sizeof(*key))))
++            memcpy(key, s.edges, s.count * sizeof(*key));
++    }
++    if (!(data = aa_mask(&s, l, t, size.width, size.height))) goto done;
++
++    props.dpiX = context->desc.dpiX;
++    props.dpiY = context->desc.dpiY;
++    if (FAILED(d2d_device_context_CreateBitmap(iface, size, data, size.width, &props, &bitmap))) goto done;
++    bp.opacity = 1;
++    bp.transform = identity;
++    bp.transform._31 = box.left;
++    bp.transform._32 = box.top;
++    if (FAILED(d2d_device_context_CreateBitmapBrush(iface, bitmap, NULL, &bp, &mask))) goto done;
++    if (key)
++    {
++        entry = &context->aa_cache[context->aa_next++ % ARRAY_SIZE(context->aa_cache)];
++        if (entry->mask) ID2D1BitmapBrush_Release(entry->mask);
++        free(entry->edges);
++        entry->edges = key;
++        key = NULL;
++        entry->box = box;
++        entry->count = s.count;
++        entry->winding = !!(s.radius || s.winding);
++        entry->sx = sx;
++        entry->sy = sy;
++        entry->mask = mask;
++        ID2D1BitmapBrush_AddRef(mask);
++    }
++
++draw:
++    /* Reuse the context's [-1,1] clear quad instead of allocating a new
++     * rectangle geometry, index buffer and vertex buffer per draw. */
++    quad._11 = (box.right - box.left) * .5f;
++    quad._22 = (box.bottom - box.top) * .5f;
++    quad._31 = (box.left + box.right) * .5f;
++    quad._32 = (box.top + box.bottom) * .5f;
++    colour = *brush;
++    d2d_matrix_multiply(&colour.transform, &world);
++    opacity = unsafe_impl_from_ID2D1Brush((ID2D1Brush *)mask);
++    context->drawing_state.transform = identity;
++    if (SUCCEEDED(d2d_device_context_update_vs_cb(context, &quad, 0))
++            && SUCCEEDED(d2d_device_context_update_ps_cb(context, &colour, opacity, FALSE, FALSE)))
++    {
++        d2d_device_context_draw(context, D2D_SHAPE_TYPE_TRIANGLE, context->ib, 6,
++                context->vb, context->vb_stride, &colour, opacity);
++        ok = TRUE;
++    }
++    context->drawing_state.transform = world;
++done:
++    free(key);
++    if (mask) ID2D1BitmapBrush_Release(mask);
++    if (bitmap) ID2D1Bitmap_Release(bitmap);
++    free(data);
++    free(s.edges);
++    return ok;
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_FillGeometry(ID2D1DeviceContext6 *iface,
+         ID2D1Geometry *geometry, ID2D1Brush *brush, ID2D1Brush *opacity_brush)
+ {
+@@ -1166,7 +1602,7 @@ static void STDMETHODCALLTYPE d2d_device_context_FillGeometry(ID2D1DeviceContext
+ 
+     if (context->target.type == D2D_TARGET_COMMAND_LIST)
+         d2d_command_list_fill_geometry(context->target.command_list, context, geometry, brush, opacity_brush);
+-    else
++    else if (opacity_brush || !d2d_try_aa(context, geometry, brush_impl, 0))
+         d2d_device_context_fill_geometry(context, geometry_impl, brush_impl, opacity_brush_impl);
+ }
+ 
+-- 
+2.56.1
+

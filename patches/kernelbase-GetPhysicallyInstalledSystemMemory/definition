@@ -1,0 +1,1 @@
+Fixes: reFX plugins lose their activation after reboots: GetPhysicallyInstalledSystemMemory() changes between boots

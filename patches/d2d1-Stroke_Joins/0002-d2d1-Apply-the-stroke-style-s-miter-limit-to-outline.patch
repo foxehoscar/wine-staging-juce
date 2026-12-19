@@ -1,0 +1,107 @@
+From f7732f56a345195aebb0079a927de704e1110b8a Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 07/17] d2d1: Apply the stroke style's miter limit to outline
+ joins.
+
+DrawGeometry() ignored its stroke style, and the outline vertex shader
+extended miter joins without limit, so sharp corners produced long
+spikes. Pass the miter limit to the shader and clamp the join so that
+its length does not exceed the limit times half the stroke width. Use
+the default limit of 10 when no stroke style is given, and treat round
+and bevel joins as bevels. Dash and cap styles are still ignored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/d2d1/d2d1_private.h |  2 ++
+ dlls/d2d1/device.c       | 27 +++++++++++++++++++++++----
+ 2 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index ea4c49641f4..4ef58152e3a 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -139,6 +139,7 @@ struct d2d_vs_cb
+     } transform_geometry;
+     struct d2d_vec4 transform_rtx;
+     struct d2d_vec4 transform_rty;
++    struct d2d_vec4 stroke_params; /* x: miter limit */
+ };
+ 
+ struct d2d_device_context_ops
+@@ -232,6 +233,7 @@ struct d2d_device_context
+         D2D1_RECT_F content_bounds;
+         float opacity;
+     } *layers;
++    float miter_limit; /* For the current DrawGeometry(); 0 means the default. */
+     size_t layers_size;
+     size_t layer_count;
+ };
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 70936cc10ab..0e947017aca 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -863,6 +863,10 @@ static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *contex
+     cb_data->transform_rty.z = w->_32 * tmp_y;
+     cb_data->transform_rty.w = -2.0f / context->pixel_size.height;
+ 
++    /* D2D1_STROKE_STYLE_PROPERTIES default miter limit. */
++    cb_data->stroke_params.x = context->miter_limit > 0.0f ? context->miter_limit : 10.0f;
++    cb_data->stroke_params.y = cb_data->stroke_params.z = cb_data->stroke_params.w = 0.0f;
++
+     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->vs_cb, 0);
+     ID3D11DeviceContext_Release(d3d_context);
+ 
+@@ -1017,16 +1021,27 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
+         return;
+     }
+ 
+-    if (stroke_style)
+-        FIXME("Ignoring stroke style %p.\n", stroke_style);
+-
+     if (stroke_style_impl)
+     {
+-        if (stroke_style_impl->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
++        const D2D1_STROKE_STYLE_PROPERTIES1 *desc = &stroke_style_impl->desc;
++
++        if (desc->dashStyle != D2D1_DASH_STYLE_SOLID)
++            FIXME("Ignoring dash style %#x.\n", desc->dashStyle);
++        if (desc->startCap != D2D1_CAP_STYLE_FLAT || desc->endCap != D2D1_CAP_STYLE_FLAT)
++            WARN("Ignoring cap styles %#x/%#x.\n", desc->startCap, desc->endCap);
++
++        if (desc->transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
+             stroke_width /= context->drawing_state.transform.m11;
++
++        /* Round joins are drawn as bevels for now. */
++        if (desc->lineJoin == D2D1_LINE_JOIN_MITER || desc->lineJoin == D2D1_LINE_JOIN_MITER_OR_BEVEL)
++            context->miter_limit = max(desc->miterLimit, 1.0f);
++        else
++            context->miter_limit = 1.0f;
+     }
+ 
+     d2d_device_context_draw_geometry(context, geometry_impl, brush_impl, stroke_width);
++    context->miter_limit = 0.0f;
+ }
+ 
+ static void d2d_device_context_fill_geometry(struct d2d_device_context *render_target,
+@@ -3977,6 +3992,7 @@ static const char shape_vs_code_outline[] =
+     "float stroke_width;\n"
+     "float4 transform_rtx;\n"
+     "float4 transform_rty;\n"
++    "float4 stroke_params;\n"
+     "\n"
+     "struct output\n"
+     "{\n"
+@@ -4011,6 +4027,9 @@ static const char shape_vs_code_outline[] =
+     "     *         = (q̂ₚᵣₑᵥ⊥ · q̂ₙₑₓₜ) / (1 + (q̂ₚᵣₑᵥ · q̂ₙₑₓₜ)) */\n"
+     "    v_p = float2(-q_prev.y, q_prev.x);\n"
+     "    l = -dot(v_p, q_next) / (1.0f + dot(q_prev, q_next));\n"
++    "    /* Miter limit: |q_i| = sqrt(1 + l²) must not exceed it. */\n"
++    "    l = clamp(l, -sqrt(max(stroke_params.x * stroke_params.x - 1.0f, 0.0f)),\n"
++    "            sqrt(max(stroke_params.x * stroke_params.x - 1.0f, 0.0f)));\n"
+     "    q_i = l * q_prev + v_p;\n"
+     "\n"
+     "    o.b = float4(0.0, 0.0, 0.0, 0.0);\n"
+-- 
+2.56.1
+

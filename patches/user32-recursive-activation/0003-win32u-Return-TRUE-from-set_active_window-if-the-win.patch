@@ -1,0 +1,39 @@
+From 2328eb8c4ebe0bc584ae5d8507a47b8456c4da96 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 13/17] win32u: Return TRUE from set_active_window() if the
+ window is already active.
+
+Since set_active_window() returns ret instead of TRUE, the early exit
+for a window that is already active returns an uninitialized value.
+process_mouse_message() activates the clicked window's top-level window
+on every button press in a window other than the active one (including
+any child window), and eats the click if that fails. In yabridge plugin
+windows the foreground alternated between the plugin and no window, so
+every second press took this path and was dropped: double-clicks never
+reached reFX Nexus 5, which needed four or five clicks to load a preset.
+
+Return TRUE on that path, as upstream Wine does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/win32u/input.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index d298ee0933a..7f57e27c031 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -2100,6 +2100,9 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
+ 
+     if (previous == hwnd)
+     {
++        /* The window is already active; this is a success, and callers such as
++         * process_mouse_message() eat the click if we return FALSE. */
++        ret = TRUE;
+         if (prev) *prev = hwnd;
+         goto done;
+     }
+-- 
+2.56.1
+

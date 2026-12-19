@@ -1,5 +1,7 @@
 Fixes: [54968] dcomp: Implement DCompositionCreateDevice2
 Fixes: [58315] Clip Studio Paint 4 menus turn black when clicked
+Fixes: [60636] JUCE 8 applications (reFX Cloud) intermittently show half-drawn frames
+Fixes: JUCE 8 applications (Nexus 5, Rippler) show stale content and black rectangles: Present1() ignores dirty rectangles
 
 # Helps: Corgi Warlock (SteamID: 414920)
 

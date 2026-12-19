@@ -1,0 +1,189 @@
+From 7f967e289b072119eda09b2eef9dfc9401e217c0 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 10/17] dxgi: Keep the previous frame outside the dirty
+ rectangles in Present1().
+
+JUCE 8 presents its flip-sequential swap chains with Present1() and
+dirty rectangles, and only redraws those rectangles. On Windows, the
+rest of the presented image is the previously presented frame. Wine
+ignored the present parameters, and wined3d rotates the back buffers,
+so the rest of the window showed a frame from two presents earlier:
+graphs flickered between old and new content, the previous view showed
+through after switching views, and dialogs had black rectangles over
+them (reFX Nexus 5, Rippler, Vanguard).
+
+Keep the copy of the last presented frame for every flip-sequential
+swap chain, not only composition ones, merge the dirty rectangles into
+it, and copy the result to the back buffer before presenting it.
+Scroll rectangles are still ignored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/dxgi/swapchain.c | 83 ++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 66 insertions(+), 17 deletions(-)
+
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+index 5b28b3629c2..270b77a9447 100644
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -328,22 +328,28 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDevice(IDXGISwapChain4 *ifac
+ static const GUID dxgi_composition_swapchain_guid = {0x6f1c2a4e,0x2b0d,0x4c71,{0x9a,0x31,0x5e,0x8d,0x40,0x77,0x12,0xc3}};
+ static const GUID dxgi_composition_snapshot_guid = {0x6f1c2a4f,0x2b0d,0x4c71,{0x9a,0x31,0x5e,0x8d,0x40,0x77,0x12,0xc3}};
+ 
+-static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *swapchain)
++/* Keep a copy of the frame that was presented last: dcomp composites it, and
++ * Present1() with dirty rectangles needs it. On Windows, presenting a flip
++ * model swap chain with dirty rectangles shows the previous frame outside of
++ * them, so applications such as JUCE 8 only redraw the dirty rectangles. The
++ * back buffer may hold an older frame though, as wined3d rotates the buffers.
++ * So copy the dirty rectangles into the snapshot, and the result back into the
++ * back buffer before it's presented. */
++static void d3d11_swapchain_update_snapshot(struct d3d11_swapchain *swapchain,
++        const DXGI_PRESENT_PARAMETERS *present_parameters)
+ {
+     IDXGISwapChain4 *iface = &swapchain->IDXGISwapChain4_iface;
+     ID3D11Texture2D *back_buffer, *snapshot = NULL;
+     D3D11_TEXTURE2D_DESC desc, snapshot_desc;
+     ID3D11DeviceContext *context;
+     ID3D11Multithread *multithread;
++    BOOL merge = FALSE;
+     ID3D11Device *device;
+-    BOOL composition;
+     IUnknown *object;
++    D3D11_BOX box;
++    unsigned int i;
+     UINT size;
+ 
+-    size = sizeof(composition);
+-    if (FAILED(IDXGISwapChain4_GetPrivateData(iface, &dxgi_composition_swapchain_guid, &size, &composition)))
+-        return;
+-
+     if (FAILED(IDXGISwapChain4_GetBuffer(iface, 0, &IID_ID3D11Texture2D, (void **)&back_buffer)))
+         return;
+     ID3D11Texture2D_GetDesc(back_buffer, &desc);
+@@ -365,7 +371,11 @@ static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *
+         IUnknown_Release(object);
+     }
+ 
+-    if (!snapshot)
++    if (snapshot)
++    {
++        merge = present_parameters && present_parameters->DirtyRectsCount;
++    }
++    else
+     {
+         snapshot_desc = desc;
+         snapshot_desc.Usage = D3D11_USAGE_DEFAULT;
+@@ -374,7 +384,7 @@ static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *
+         snapshot_desc.MiscFlags = 0;
+         if (FAILED(ID3D11Device_CreateTexture2D(device, &snapshot_desc, NULL, &snapshot)))
+         {
+-            WARN("Failed to create composition snapshot texture.\n");
++            WARN("Failed to create snapshot texture.\n");
+             goto done;
+         }
+         IDXGISwapChain4_SetPrivateDataInterface(iface, &dxgi_composition_snapshot_guid, (IUnknown *)snapshot);
+@@ -385,7 +395,30 @@ static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *
+         multithread = NULL;
+     if (multithread)
+         ID3D11Multithread_Enter(multithread);
+-    ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)snapshot, (ID3D11Resource *)back_buffer);
++    if (merge)
++    {
++        for (i = 0; i < present_parameters->DirtyRectsCount; ++i)
++        {
++            const RECT *r = &present_parameters->pDirtyRects[i];
++
++            box.left = max(r->left, 0);
++            box.top = max(r->top, 0);
++            box.right = min(r->right, (LONG)desc.Width);
++            box.bottom = min(r->bottom, (LONG)desc.Height);
++            box.front = 0;
++            box.back = 1;
++            if (r->left >= r->right || r->top >= r->bottom
++                    || (LONG)box.left >= (LONG)box.right || (LONG)box.top >= (LONG)box.bottom)
++                continue;
++            ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)snapshot, 0,
++                    box.left, box.top, 0, (ID3D11Resource *)back_buffer, 0, &box);
++        }
++        ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)back_buffer, (ID3D11Resource *)snapshot);
++    }
++    else
++    {
++        ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)snapshot, (ID3D11Resource *)back_buffer);
++    }
+     if (multithread)
+     {
+         ID3D11Multithread_Leave(multithread);
+@@ -399,9 +432,19 @@ done:
+     ID3D11Texture2D_Release(back_buffer);
+ }
+ 
++static BOOL d3d11_swapchain_is_composition(struct d3d11_swapchain *swapchain)
++{
++    BOOL composition;
++    UINT size = sizeof(composition);
++
++    return SUCCEEDED(IDXGISwapChain4_GetPrivateData(&swapchain->IDXGISwapChain4_iface,
++            &dxgi_composition_swapchain_guid, &size, &composition));
++}
++
+ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+-        unsigned int sync_interval, unsigned int flags)
++        unsigned int sync_interval, unsigned int flags, const DXGI_PRESENT_PARAMETERS *present_parameters)
+ {
++    struct wined3d_swapchain_desc wined3d_desc;
+     HRESULT hr;
+ 
+     if (sync_interval > 4)
+@@ -420,14 +463,20 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+         return S_OK;
+     }
+ 
++    /* Track the presented frame of every flip model swap chain, not only when
++     * this Present1() call has dirty rectangles: the next call may have them. */
++    wined3d_mutex_lock();
++    wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
++    wined3d_mutex_unlock();
++    if ((wined3d_desc.backbuffer_count > 1 && wined3d_desc.swap_effect == WINED3D_SWAP_EFFECT_FLIP_SEQUENTIAL)
++            || d3d11_swapchain_is_composition(swapchain))
++        d3d11_swapchain_update_snapshot(swapchain, present_parameters);
++
+     hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, NULL, NULL, NULL, sync_interval, 0);
+     if (hr == WINED3DOK_PRESENT_OCCLUDED)
+         return DXGI_STATUS_OCCLUDED;
+     if (SUCCEEDED(hr))
+-    {
+         InterlockedIncrement(&swapchain->present_count);
+-        d3d11_swapchain_update_composition_snapshot(swapchain);
+-    }
+     return hr;
+ }
+ 
+@@ -437,7 +486,7 @@ static HRESULT STDMETHODCALLTYPE DECLSPEC_HOTPATCH d3d11_swapchain_Present(IDXGI
+ 
+     TRACE("iface %p, sync_interval %u, flags %#x.\n", iface, sync_interval, flags);
+ 
+-    return d3d11_swapchain_present(swapchain, sync_interval, flags);
++    return d3d11_swapchain_present(swapchain, sync_interval, flags, NULL);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetBuffer(IDXGISwapChain4 *iface,
+@@ -884,10 +933,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_Present1(IDXGISwapChain4 *iface
+     TRACE("iface %p, sync_interval %u, flags %#x, present_parameters %p.\n",
+             iface, sync_interval, flags, present_parameters);
+ 
+-    if (present_parameters)
+-        FIXME("Ignored present parameters %p.\n", present_parameters);
++    if (present_parameters && (present_parameters->pScrollRect || present_parameters->pScrollOffset))
++        FIXME("Ignoring scroll rectangle.\n");
+ 
+-    return d3d11_swapchain_present(swapchain, sync_interval, flags);
++    return d3d11_swapchain_present(swapchain, sync_interval, flags, present_parameters);
+ }
+ 
+ static BOOL STDMETHODCALLTYPE d3d11_swapchain_IsTemporaryMonoSupported(IDXGISwapChain4 *iface)
+-- 
+2.56.1
+
