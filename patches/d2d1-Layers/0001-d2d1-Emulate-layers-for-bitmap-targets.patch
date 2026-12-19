@@ -1,0 +1,318 @@
+From bb558a25fd193bb8c3ae1e190424c25acb1107c3 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 02/17] d2d1: Emulate layers for bitmap targets.
+
+PushLayer() and PopLayer() were stubs for non-command-list targets, so
+nothing was clipped to the layer. JUCE 8's Direct2D renderer pushes a
+layer whose geometric mask is the dirty region, clears, and repaints only
+that region; without clipping, the Clear() wipes the whole target and
+everything outside the repainted region disappears.
+
+Emulate layers by copying the target on PushLayer(). On PopLayer(), copy
+what was drawn, restore the target from the saved copy, and fill the
+transformed geometric mask (or the content bounds) with a bitmap brush
+of the drawn content at the layer opacity, through the layer's opacity
+brush if it has one (JUCE uses that to paint through an image's alpha).
+Layer options are not supported.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/d2d1/d2d1_private.h |  13 +++
+ dlls/d2d1/device.c       | 208 +++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 212 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 6e1479c2d86..ea4c49641f4 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -221,6 +221,19 @@ struct d2d_device_context
+     struct d2d_clip_stack clip_stack;
+ 
+     struct d2d_indexed_objects vertex_buffers;
++
++    struct d2d_layer_state
++    {
++        ID2D1Bitmap1 *backup;
++        ID2D1Geometry *mask;
++        ID2D1Brush *opacity_brush;
++        D2D1_MATRIX_3X2_F mask_transform;
++        D2D1_MATRIX_3X2_F world_transform;
++        D2D1_RECT_F content_bounds;
++        float opacity;
++    } *layers;
++    size_t layers_size;
++    size_t layer_count;
+ };
+ 
+ HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *surface, IUnknown *outer_unknown,
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 5a1a1dd0eff..0fae718ed93 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -259,6 +259,22 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_AddRef(IUnknown *iface)
+     return refcount;
+ }
+ 
++static void d2d_device_context_reset_layers(struct d2d_device_context *context)
++{
++    struct d2d_layer_state *layer;
++
++    while (context->layer_count)
++    {
++        layer = &context->layers[--context->layer_count];
++        if (layer->backup)
++            ID2D1Bitmap1_Release(layer->backup);
++        if (layer->mask)
++            ID2D1Geometry_Release(layer->mask);
++        if (layer->opacity_brush)
++            ID2D1Brush_Release(layer->opacity_brush);
++    }
++}
++
+ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
+ {
+     struct d2d_device_context *context = impl_from_IUnknown(iface);
+@@ -271,6 +287,8 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
+         unsigned int i, j, k;
+ 
+         d2d_clip_stack_cleanup(&context->clip_stack);
++        d2d_device_context_reset_layers(context);
++        free(context->layers);
+         IDWriteRenderingParams_Release(context->default_text_rendering_params);
+         if (context->text_rendering_params)
+             IDWriteRenderingParams_Release(context->text_rendering_params);
+@@ -1850,31 +1868,195 @@ static void STDMETHODCALLTYPE d2d_device_context_GetTags(ID2D1DeviceContext6 *if
+     *tag2 = render_target->drawing_state.tag2;
+ }
+ 
++/* Layers are emulated for bitmap targets: the target is copied on PushLayer(),
++ * drawing then proceeds unclipped, and on PopLayer() the target is restored
++ * from that copy and the content drawn in the meantime is composited back
++ * inside the (transformed) geometric mask, or the content bounds, with the
++ * layer opacity. Opacity brushes and layer options are not supported. */
++static HRESULT d2d_device_context_create_target_copy(struct d2d_device_context *context, ID2D1Bitmap1 **copy)
++{
++    struct d2d_bitmap *target = context->target.bitmap;
++    D2D1_BITMAP_PROPERTIES1 desc;
++    HRESULT hr;
++
++    desc.pixelFormat = target->format;
++    desc.dpiX = target->dpi_x;
++    desc.dpiY = target->dpi_y;
++    desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
++    desc.colorContext = NULL;
++
++    if (FAILED(hr = ID2D1DeviceContext6_CreateBitmap(&context->ID2D1DeviceContext6_iface,
++            target->pixel_size, NULL, 0, &desc, copy)))
++        return hr;
++
++    if (FAILED(hr = ID2D1Bitmap1_CopyFromBitmap(*copy, NULL, (ID2D1Bitmap *)&target->ID2D1Bitmap1_iface, NULL)))
++    {
++        ID2D1Bitmap1_Release(*copy);
++        *copy = NULL;
++    }
++
++    return hr;
++}
++
++static void d2d_device_context_push_layer(struct d2d_device_context *context,
++        const D2D1_LAYER_PARAMETERS1 *parameters)
++{
++    struct d2d_layer_state *layer;
++    HRESULT hr;
++
++    if (parameters->layerOptions)
++        FIXME("Ignoring layer options %#x.\n", parameters->layerOptions);
++
++    if (context->target.type != D2D_TARGET_BITMAP)
++        return;
++
++    if (!d2d_array_reserve((void **)&context->layers, &context->layers_size,
++            context->layer_count + 1, sizeof(*context->layers)))
++    {
++        ERR("Failed to grow the layer stack.\n");
++        return;
++    }
++
++    layer = &context->layers[context->layer_count++];
++    memset(layer, 0, sizeof(*layer));
++    if (FAILED(hr = d2d_device_context_create_target_copy(context, &layer->backup)))
++        WARN("Failed to copy the layer target, hr %#lx.\n", hr);
++    if ((layer->mask = parameters->geometricMask))
++        ID2D1Geometry_AddRef(layer->mask);
++    if ((layer->opacity_brush = parameters->opacityBrush))
++        ID2D1Brush_AddRef(layer->opacity_brush);
++    layer->mask_transform = parameters->maskTransform;
++    layer->world_transform = context->drawing_state.transform;
++    layer->content_bounds = parameters->contentBounds;
++    layer->opacity = parameters->opacity;
++}
++
++static void d2d_device_context_pop_layer(struct d2d_device_context *context)
++{
++    static const D2D1_MATRIX_3X2_F identity = {{{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}}};
++    ID2D1DeviceContext6 *iface = &context->ID2D1DeviceContext6_iface;
++    D2D1_BITMAP_BRUSH_PROPERTIES1 brush_desc;
++    D2D1_DRAWING_STATE_DESCRIPTION1 state;
++    ID2D1TransformedGeometry *mask = NULL;
++    ID2D1RectangleGeometry *bounds = NULL;
++    D2D1_MATRIX_3X2_F opacity_transform;
++    ID2D1BitmapBrush1 *brush = NULL;
++    struct d2d_layer_state layer;
++    ID2D1Bitmap1 *drawn = NULL;
++    D2D1_MATRIX_3X2_F m;
++    D2D1_RECT_F rect;
++
++    if (!context->layer_count)
++    {
++        WARN("No layer to pop.\n");
++        return;
++    }
++    layer = context->layers[--context->layer_count];
++
++    if (!layer.backup || context->target.type != D2D_TARGET_BITMAP)
++        goto done;
++
++    /* Keep what was drawn while the layer was active, then restore the target. */
++    if (FAILED(d2d_device_context_create_target_copy(context, &drawn)))
++        goto done;
++    if (FAILED(ID2D1Bitmap1_CopyFromBitmap(&context->target.bitmap->ID2D1Bitmap1_iface,
++            NULL, (ID2D1Bitmap *)layer.backup, NULL)))
++        goto done;
++
++    brush_desc.extendModeX = D2D1_EXTEND_MODE_CLAMP;
++    brush_desc.extendModeY = D2D1_EXTEND_MODE_CLAMP;
++    brush_desc.interpolationMode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
++    if (FAILED(ID2D1DeviceContext6_CreateBitmapBrush(iface, (ID2D1Bitmap *)drawn, &brush_desc, NULL, &brush)))
++        goto done;
++    ID2D1BitmapBrush1_SetOpacity(brush, layer.opacity);
++
++    state = context->drawing_state;
++    context->drawing_state.antialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
++
++    if (layer.mask)
++    {
++        m = layer.mask_transform;
++        d2d_matrix_multiply(&m, &layer.world_transform);
++        context->drawing_state.transform = identity;
++        /* The opacity brush is in the layer's world space; we draw in target space. */
++        if (layer.opacity_brush)
++        {
++            ID2D1Brush_GetTransform(layer.opacity_brush, &opacity_transform);
++            m = opacity_transform;
++            d2d_matrix_multiply(&m, &layer.world_transform);
++            ID2D1Brush_SetTransform(layer.opacity_brush, &m);
++            m = layer.mask_transform;
++            d2d_matrix_multiply(&m, &layer.world_transform);
++        }
++        if (SUCCEEDED(ID2D1Factory_CreateTransformedGeometry(context->factory, layer.mask, &m, &mask)))
++            ID2D1DeviceContext6_FillGeometry(iface, (ID2D1Geometry *)mask, (ID2D1Brush *)brush, layer.opacity_brush);
++        if (layer.opacity_brush)
++            ID2D1Brush_SetTransform(layer.opacity_brush, &opacity_transform);
++    }
++    else
++    {
++        rect.left = max(layer.content_bounds.left, -1.0e7f);
++        rect.top = max(layer.content_bounds.top, -1.0e7f);
++        rect.right = min(layer.content_bounds.right, 1.0e7f);
++        rect.bottom = min(layer.content_bounds.bottom, 1.0e7f);
++        /* Map the brush back to target space so the copy lines up 1:1. */
++        m = layer.world_transform;
++        if (D2D1InvertMatrix(&m))
++            ID2D1BitmapBrush1_SetTransform(brush, &m);
++        context->drawing_state.transform = layer.world_transform;
++        if (!layer.opacity_brush)
++            ID2D1DeviceContext6_FillRectangle(iface, &rect, (ID2D1Brush *)brush);
++        else if (SUCCEEDED(ID2D1Factory_CreateRectangleGeometry(context->factory, &rect, &bounds)))
++            ID2D1DeviceContext6_FillGeometry(iface, (ID2D1Geometry *)bounds, (ID2D1Brush *)brush,
++                    layer.opacity_brush);
++    }
++
++    context->drawing_state = state;
++
++done:
++    if (mask)
++        ID2D1TransformedGeometry_Release(mask);
++    if (bounds)
++        ID2D1RectangleGeometry_Release(bounds);
++    if (brush)
++        ID2D1BitmapBrush1_Release(brush);
++    if (drawn)
++        ID2D1Bitmap1_Release(drawn);
++    if (layer.backup)
++        ID2D1Bitmap1_Release(layer.backup);
++    if (layer.mask)
++        ID2D1Geometry_Release(layer.mask);
++    if (layer.opacity_brush)
++        ID2D1Brush_Release(layer.opacity_brush);
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_PushLayer(ID2D1DeviceContext6 *iface,
+         const D2D1_LAYER_PARAMETERS *layer_parameters, ID2D1Layer *layer)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    D2D1_LAYER_PARAMETERS1 parameters;
+ 
+-    FIXME("iface %p, layer_parameters %p, layer %p stub!\n", iface, layer_parameters, layer);
++    TRACE("iface %p, layer_parameters %p, layer %p.\n", iface, layer_parameters, layer);
+ 
+-    if (context->target.type == D2D_TARGET_COMMAND_LIST)
+-    {
+-        D2D1_LAYER_PARAMETERS1 parameters;
++    memcpy(&parameters, layer_parameters, sizeof(*layer_parameters));
++    parameters.layerOptions = D2D1_LAYER_OPTIONS1_NONE;
+ 
+-        memcpy(&parameters, layer_parameters, sizeof(*layer_parameters));
+-        parameters.layerOptions = D2D1_LAYER_OPTIONS1_NONE;
++    if (context->target.type == D2D_TARGET_COMMAND_LIST)
+         d2d_command_list_push_layer(context->target.command_list, context, &parameters);
+-    }
++    else
++        d2d_device_context_push_layer(context, &parameters);
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_PopLayer(ID2D1DeviceContext6 *iface)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+ 
+-    FIXME("iface %p stub!\n", iface);
++    TRACE("iface %p.\n", iface);
+ 
+     if (context->target.type == D2D_TARGET_COMMAND_LIST)
+         d2d_command_list_pop_layer(context->target.command_list);
++    else
++        d2d_device_context_pop_layer(context);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_Flush(ID2D1DeviceContext6 *iface, D2D1_TAG *tag1, D2D1_TAG *tag2)
+@@ -2101,6 +2283,12 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6
+     if (tag2)
+         *tag2 = context->error.tag2;
+ 
++    if (context->layer_count)
++    {
++        WARN("%Iu layer(s) not popped before EndDraw().\n", context->layer_count);
++        d2d_device_context_reset_layers(context);
++    }
++
+     if (context->ops && context->ops->device_context_present)
+     {
+         if (FAILED(hr = context->ops->device_context_present(context->outer_unknown)))
+@@ -2818,10 +3006,12 @@ static void STDMETHODCALLTYPE d2d_device_context_ID2D1DeviceContext_PushLayer(ID
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+ 
+-    FIXME("iface %p, layer_parameters %p, layer %p stub!\n", iface, layer_parameters, layer);
++    TRACE("iface %p, layer_parameters %p, layer %p.\n", iface, layer_parameters, layer);
+ 
+     if (context->target.type == D2D_TARGET_COMMAND_LIST)
+         d2d_command_list_push_layer(context->target.command_list, context, layer_parameters);
++    else
++        d2d_device_context_push_layer(context, layer_parameters);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_InvalidateEffectInputRectangle(ID2D1DeviceContext6 *iface,
+-- 
+2.56.1
+

@@ -1,0 +1,69 @@
+From 29e786be4d5567d75736c2a89b8fb703d0f88930 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 11/17] d2d1: Treat nearly straight beziers as flat when
+ resolving overlaps.
+
+Applications often draw straight lines as beziers, for example icons
+exported from vector editors. Rounding leaves the control point slightly
+off the line, d2d_geometry_check_bezier_overlap() then reports overlaps
+between these slivers, and splitting them never removes the overlap, so
+ID2D1GeometrySink_Close() never returns. reFX Rippler froze this way
+when opening its library: the ten segments of a download arrow had been
+split into about 200000 when the thread was inspected.
+
+Consider a bezier flat when its control point is within rounding
+distance of its chord. As every split quarters that distance, this also
+bounds the number of splits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/d2d1/geometry.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
+index 4e7c6a651da..98b9a19fe18 100644
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -3525,6 +3525,29 @@ static BOOL d2d_geometry_get_next_bezier_segment_idx(struct d2d_geometry *geomet
+     return d2d_geometry_get_bezier_segment_idx(geometry, idx, TRUE);
+ }
+ 
++/* Returns whether the control point of a quadratic bezier is so close to the
++ * line between its end points that the curve is a straight line up to
++ * rounding. Applications commonly draw straight lines as beziers; testing
++ * those for overlaps is meaningless, and splitting them doesn't make them any
++ * less degenerate. */
++static BOOL d2d_bezier_is_flat(const D2D1_POINT_2F *p0, const D2D1_POINT_2F *p1, const D2D1_POINT_2F *p2)
++{
++    float ccw, chord, scale;
++    D2D1_POINT_2F v;
++
++    if (!(ccw = d2d_point_ccw(p0, p1, p2)))
++        return TRUE;
++
++    d2d_point_subtract(&v, p2, p0);
++    chord = d2d_point_length(&v);
++    scale = max(max(max(fabsf(p0->x), fabsf(p0->y)), max(fabsf(p1->x), fabsf(p1->y))),
++            max(fabsf(p2->x), fabsf(p2->y)));
++
++    /* "ccw / chord" is the distance between the control point and the chord.
++     * Each split quarters it, so this also bounds the number of splits. */
++    return fabsf(ccw) <= chord * scale * 64.0f * FLT_EPSILON;
++}
++
+ static BOOL d2d_geometry_check_bezier_overlap(struct d2d_geometry *geometry,
+         const struct d2d_segment_idx *idx_p, const struct d2d_segment_idx *idx_q)
+ {
+@@ -3544,7 +3567,7 @@ static BOOL d2d_geometry_check_bezier_overlap(struct d2d_geometry *geometry,
+     b[1] = &figure->bezier_controls[idx_q->control_idx];
+     b[2] = &figure->vertices[idx_q->vertex_idx + 1];
+ 
+-    if (d2d_point_ccw(a[0], a[1], a[2]) == 0.0f || d2d_point_ccw(b[0], b[1], b[2]) == 0.0f)
++    if (d2d_bezier_is_flat(a[0], a[1], a[2]) || d2d_bezier_is_flat(b[0], b[1], b[2]))
+         return FALSE;
+ 
+     d2d_point_subtract(&v_q[0], b[1], b[0]);
+-- 
+2.56.1
+

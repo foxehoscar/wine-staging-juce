@@ -1,0 +1,1 @@
+Fixes: JUCE 8 plugins (SuperClassic) draw glows and drop shadows as hard-edged shapes: DrawImage() ignores effects, and ConvolveMatrix is not registered

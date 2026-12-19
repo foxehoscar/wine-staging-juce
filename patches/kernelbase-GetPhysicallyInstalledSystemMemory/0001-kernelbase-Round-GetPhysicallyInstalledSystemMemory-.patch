@@ -1,0 +1,44 @@
+From a3528623db0593083029b7b19014fd0028072842 Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 12/17] kernelbase: Round GetPhysicallyInstalledSystemMemory()
+ up to whole gigabytes.
+
+Windows returns the capacity of the installed memory modules, which
+doesn't change between boots. Wine returns the memory usable by the host
+kernel, which varies by a few kilobytes from boot to boot. reFX plugins
+(Nexus 5, Vanguard 2, Rippler) include this value in their computer ID,
+so after some reboots they treated the machine as a new computer,
+deleted their licence and required a new activation, eventually using
+up the account's activations.
+
+Round the value up to whole gigabytes so that it is stable. It still
+isn't what Windows reports, which would need the memory device tables
+in Wine's SMBIOS data.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/kernelbase/memory.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 9a5e152db6e..7ce3a7901ea 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -1391,7 +1391,12 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetPhysicallyInstalledSystemMemory( ULONGLONG *mem
+     }
+     status.dwLength = sizeof(status);
+     GlobalMemoryStatusEx( &status );
+-    *memory = status.ullTotalPhys / 1024;
++    /* Windows reports the capacity of the installed memory modules, which
++     * doesn't change between boots. The usable memory reported by the host
++     * kernel varies by a few kilobytes from boot to boot, and applications
++     * use this value to identify the computer, so round it up to a whole
++     * number of gigabytes. */
++    *memory = (status.ullTotalPhys + ((ULONGLONG)1 << 30) - 1) / ((ULONGLONG)1 << 30) * (1024 * 1024);
+     return TRUE;
+ }
+ 
+-- 
+2.56.1
+

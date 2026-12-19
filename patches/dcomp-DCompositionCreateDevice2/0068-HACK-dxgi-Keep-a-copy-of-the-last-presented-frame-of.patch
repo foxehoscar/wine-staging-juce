@@ -1,0 +1,162 @@
+From 961495266e6652823d6bd4e778a43104c9d2c13b Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 03/17] HACK: dxgi: Keep a copy of the last presented frame of
+ composition swapchains.
+
+Composition swapchains are HWND swapchains on a hidden window, and dcomp
+composites their back buffer from its own thread on a timer. That races
+with the application's rendering, so partially drawn frames (cleared
+regions not yet repainted) are occasionally shown.
+
+Mark composition swapchains with private data, and after every successful
+Present() copy back buffer 0 into a snapshot texture that is stored in
+the swapchain's private data for dcomp to use.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/dxgi/factory.c   | 13 ++++++-
+ dlls/dxgi/swapchain.c | 79 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 91 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/dxgi/factory.c b/dlls/dxgi/factory.c
+index d1015dd775c..d90791e7971 100644
+--- a/dlls/dxgi/factory.c
++++ b/dlls/dxgi/factory.c
+@@ -387,16 +387,27 @@ static void STDMETHODCALLTYPE dxgi_factory_UnregisterOcclusionStatus(IWineDXGIFa
+     FIXME("iface %p, cookie %#lx stub!\n", iface, cookie);
+ }
+ 
++/* HACK: Composition swapchains are backed by an HWND swapchain on a hidden window
++ * and dcomp composites their contents itself. dxgi marks such swapchains and
++ * keeps a copy of the back buffer as of the last Present() in the swapchain's
++ * private data, so that dcomp only ever composites completed frames. */
++static const GUID dxgi_composition_swapchain_guid = {0x6f1c2a4e,0x2b0d,0x4c71,{0x9a,0x31,0x5e,0x8d,0x40,0x77,0x12,0xc3}};
++
+ static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
+         IUnknown *device, const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGIOutput *output, IDXGISwapChain1 **swapchain)
+ {
++    BOOL composition = TRUE;
++    HRESULT hr;
+     HWND hwnd;
+ 
+     FIXME("iface %p, device %p, desc %p, output %p, swapchain %p stub!\n",
+             iface, device, desc, output, swapchain);
+ 
+     hwnd = CreateWindowA("static", NULL, WS_POPUP, 0, 0, desc->Width, desc->Height, 0, 0, 0, NULL);
+-    return dxgi_factory_CreateSwapChainForHwnd(iface, device, hwnd, desc, NULL, output, swapchain);
++    if (SUCCEEDED(hr = dxgi_factory_CreateSwapChainForHwnd(iface, device, hwnd, desc, NULL, output, swapchain)))
++        IDXGISwapChain1_SetPrivateData(*swapchain, &dxgi_composition_swapchain_guid,
++                sizeof(composition), &composition);
++    return hr;
+ }
+ 
+ static UINT STDMETHODCALLTYPE dxgi_factory_GetCreationFlags(IWineDXGIFactory *iface)
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+index 8cb795c8799..5b28b3629c2 100644
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "dxgi_private.h"
++#include "d3d11_4.h"
+ 
+ #define VKD3D_NO_VULKAN_H
+ #define VKD3D_NO_WIN32_TYPES
+@@ -323,6 +324,81 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDevice(IDXGISwapChain4 *ifac
+ 
+ /* IDXGISwapChain1 methods */
+ 
++/* See dxgi_factory_CreateSwapChainForComposition(). */
++static const GUID dxgi_composition_swapchain_guid = {0x6f1c2a4e,0x2b0d,0x4c71,{0x9a,0x31,0x5e,0x8d,0x40,0x77,0x12,0xc3}};
++static const GUID dxgi_composition_snapshot_guid = {0x6f1c2a4f,0x2b0d,0x4c71,{0x9a,0x31,0x5e,0x8d,0x40,0x77,0x12,0xc3}};
++
++static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *swapchain)
++{
++    IDXGISwapChain4 *iface = &swapchain->IDXGISwapChain4_iface;
++    ID3D11Texture2D *back_buffer, *snapshot = NULL;
++    D3D11_TEXTURE2D_DESC desc, snapshot_desc;
++    ID3D11DeviceContext *context;
++    ID3D11Multithread *multithread;
++    ID3D11Device *device;
++    BOOL composition;
++    IUnknown *object;
++    UINT size;
++
++    size = sizeof(composition);
++    if (FAILED(IDXGISwapChain4_GetPrivateData(iface, &dxgi_composition_swapchain_guid, &size, &composition)))
++        return;
++
++    if (FAILED(IDXGISwapChain4_GetBuffer(iface, 0, &IID_ID3D11Texture2D, (void **)&back_buffer)))
++        return;
++    ID3D11Texture2D_GetDesc(back_buffer, &desc);
++    ID3D11Texture2D_GetDevice(back_buffer, &device);
++
++    size = sizeof(object);
++    if (SUCCEEDED(IDXGISwapChain4_GetPrivateData(iface, &dxgi_composition_snapshot_guid, &size, &object)))
++    {
++        if (SUCCEEDED(IUnknown_QueryInterface(object, &IID_ID3D11Texture2D, (void **)&snapshot)))
++        {
++            ID3D11Texture2D_GetDesc(snapshot, &snapshot_desc);
++            if (snapshot_desc.Width != desc.Width || snapshot_desc.Height != desc.Height
++                    || snapshot_desc.Format != desc.Format)
++            {
++                ID3D11Texture2D_Release(snapshot);
++                snapshot = NULL;
++            }
++        }
++        IUnknown_Release(object);
++    }
++
++    if (!snapshot)
++    {
++        snapshot_desc = desc;
++        snapshot_desc.Usage = D3D11_USAGE_DEFAULT;
++        snapshot_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++        snapshot_desc.CPUAccessFlags = 0;
++        snapshot_desc.MiscFlags = 0;
++        if (FAILED(ID3D11Device_CreateTexture2D(device, &snapshot_desc, NULL, &snapshot)))
++        {
++            WARN("Failed to create composition snapshot texture.\n");
++            goto done;
++        }
++        IDXGISwapChain4_SetPrivateDataInterface(iface, &dxgi_composition_snapshot_guid, (IUnknown *)snapshot);
++    }
++
++    ID3D11Device_GetImmediateContext(device, &context);
++    if (FAILED(ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread)))
++        multithread = NULL;
++    if (multithread)
++        ID3D11Multithread_Enter(multithread);
++    ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)snapshot, (ID3D11Resource *)back_buffer);
++    if (multithread)
++    {
++        ID3D11Multithread_Leave(multithread);
++        ID3D11Multithread_Release(multithread);
++    }
++    ID3D11DeviceContext_Release(context);
++    ID3D11Texture2D_Release(snapshot);
++
++done:
++    ID3D11Device_Release(device);
++    ID3D11Texture2D_Release(back_buffer);
++}
++
+ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+         unsigned int sync_interval, unsigned int flags)
+ {
+@@ -348,7 +424,10 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+     if (hr == WINED3DOK_PRESENT_OCCLUDED)
+         return DXGI_STATUS_OCCLUDED;
+     if (SUCCEEDED(hr))
++    {
+         InterlockedIncrement(&swapchain->present_count);
++        d3d11_swapchain_update_composition_snapshot(swapchain);
++    }
+     return hr;
+ }
+ 
+-- 
+2.56.1
+

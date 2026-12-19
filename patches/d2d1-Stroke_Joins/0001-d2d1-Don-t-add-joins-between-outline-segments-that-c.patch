@@ -1,0 +1,43 @@
+From 79ad910df16be4227cd086334ef7b5b3eeac331d Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 06/17] d2d1: Don't add joins between outline segments that
+ continue straight on.
+
+For collinear segments d2d_geometry_outline_add_join() adds a quad
+reaching 25 units past the shared vertex in the direction of -prev. That
+approximates a clipped miter when the path doubles back, but when the
+path continues straight on, it points along the next segment and sticks
+out past the next vertex whenever that segment is shorter than 25 units
+and the path turns afterwards. JUCE's flattened curves have many such
+short collinear segments, so stroked shapes get bars poking out of
+their corners.
+
+Segments that continue straight on already meet; don't add a join for
+them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/d2d1/geometry.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
+index 784343ea6f9..4e7c6a651da 100644
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -2960,6 +2960,12 @@ static BOOL d2d_geometry_outline_add_join(struct d2d_geometry *geometry,
+     ccw = d2d_point_ccw(&origin, prev, next);
+     if (ccw == 0.0f)
+     {
++        /* Collinear segments that continue straight on need no join. Extending
++         * past the vertex would stick out beyond the next segment when that is
++         * shorter than the extension and the path turns afterwards. */
++        if (prev->x * next->x + prev->y * next->y < 0.0f)
++            return TRUE;
++
+         d2d_outline_vertex_set(&v[0], p0->x, p0->y, -prev->x, -prev->y, -prev->x, -prev->y);
+         d2d_outline_vertex_set(&v[1], p0->x, p0->y,  prev->x,  prev->y,  prev->x,  prev->y);
+         d2d_outline_vertex_set(&v[2], p0->x + 25.0f * -prev->x, p0->y + 25.0f * -prev->y,
+-- 
+2.56.1
+

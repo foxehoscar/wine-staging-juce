@@ -1,0 +1,67 @@
+From 43aaf181d7b426fcffa514e395cdeee2fd6ff53e Mon Sep 17 00:00:00 2001
+From: David <733088+foxehoscar@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:27:22 -0500
+Subject: [PATCH 01/17] dxgi: Approximate IDXGIOutput::WaitForVBlank() using
+ the refresh rate.
+
+Sleep until the next refresh interval boundary of the output and return
+S_OK instead of E_NOTIMPL.
+
+Applications built with JUCE 7/8 run a VBlankThread that calls
+WaitForVBlank() in a loop until it succeeds, without checking whether the
+thread was asked to stop. With the stub, that thread never exits, and the
+main thread blocks forever in Thread::stopThread() during window setup,
+so the application never shows a window (e.g. reFX Cloud, Nexus 5).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/dxgi/output.c | 32 +++++++++++++++++++++++++-------
+ 1 file changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/dxgi/output.c b/dlls/dxgi/output.c
+index e828ed0d9d8..31469a708d7 100644
+--- a/dlls/dxgi/output.c
++++ b/dlls/dxgi/output.c
+@@ -363,14 +363,32 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_FindClosestMatchingMode(IDXGIOutput
+ 
+ static HRESULT STDMETHODCALLTYPE dxgi_output_WaitForVBlank(IDXGIOutput6 *iface)
+ {
+-    static BOOL once = FALSE;
++    DEVMODEW mode = {.dmSize = sizeof(mode)};
++    LARGE_INTEGER freq, now;
++    LONGLONG period, next;
++    DXGI_OUTPUT_DESC desc;
++    unsigned int hz = 60;
++    DWORD ms;
++
++    TRACE("iface %p semi-stub.\n", iface);
++
++    /* We have no vblank event to wait on; approximate one by sleeping until
++     * the next refresh interval boundary of the output. Returning an error
++     * here breaks applications that call WaitForVBlank() in a loop until it
++     * succeeds, e.g. the JUCE framework's VBlankThread. */
++    if (SUCCEEDED(IDXGIOutput6_GetDesc(iface, &desc))
++            && EnumDisplaySettingsW(desc.DeviceName, ENUM_CURRENT_SETTINGS, &mode)
++            && mode.dmDisplayFrequency > 1 && mode.dmDisplayFrequency <= 1000)
++        hz = mode.dmDisplayFrequency;
++
++    QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&now);
++    period = freq.QuadPart / hz;
++    next = (now.QuadPart / period + 1) * period;
++    ms = (next - now.QuadPart) * 1000 / freq.QuadPart;
++    Sleep(ms ? ms : 1);
+ 
+-    if (!once++)
+-        FIXME("iface %p stub!\n", iface);
+-    else
+-        TRACE("iface %p stub!\n", iface);
+-
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxgi_output_TakeOwnership(IDXGIOutput6 *iface, IUnknown *device, BOOL exclusive)
+-- 
+2.56.1
+

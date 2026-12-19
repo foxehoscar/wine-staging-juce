@@ -1,2 +1,2 @@
 Fixes: [46274] user32: Prevent a recursive loop with the activation messages.
-
+Fixes: Every second mouse click is dropped in windows whose top-level window is already active (double-clicks never register)

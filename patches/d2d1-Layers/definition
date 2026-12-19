@@ -1,0 +1,1 @@
+Fixes: JUCE 8 applications (reFX Cloud) lose most of their window contents on partial redraws: ID2D1DeviceContext::PushLayer is a stub
