@@ -1,3 +1,81 @@
+Wine Staging with JUCE 7/8 fixes
+================================
+
+This is an unofficial fork of [Wine Staging](https://gitlab.winehq.org/wine/wine-staging).
+It is Wine Staging plus a few extra patchsets that make programs built with
+[JUCE](https://juce.com) 7 and 8 work: mostly audio plugins (VST3) run through
+[yabridge](https://github.com/robbert-vdh/yabridge), and JUCE apps that draw with
+Direct2D and DirectComposition.
+
+**This fork is not affiliated with WineHQ or the Wine Staging maintainers.** The
+patches were written with the help of AI coding assistants (Claude, by
+Anthropic, and OpenAI Codex). WineHQ does not accept LLM-generated code, so these patches are not
+submitted upstream. Please don't report problems with this fork to the WineHQ bug
+tracker or forums; open an issue in this repository instead. If a problem also
+happens with official Wine or Wine Staging, report it to WineHQ as usual.
+
+What the extra patches fix
+--------------------------
+
+| Patchset | What you notice without it |
+|---|---|
+| `dxgi-WaitForVBlank` | The window of a JUCE 8 program never appears: the program deadlocks during start-up ([bug 56799](https://bugs.winehq.org/show_bug.cgi?id=56799)). |
+| `d2d1-Layers` | Most of the window disappears whenever part of it is redrawn. |
+| `dcomp-DCompositionCreateDevice2` 0068, 0069 | Frames are sometimes shown half-drawn, so the window flickers ([bug 60636](https://bugs.winehq.org/show_bug.cgi?id=60636)). |
+| `dcomp-DCompositionCreateDevice2` 0070 | Areas that weren't redrawn show an older frame: graphs flicker, the previous view shows through after switching views, dialogs have black rectangles over them. |
+| `d2d1-Gradient_Premultiply` | Soft glows are drawn as solid discs. |
+| `d2d1-Stroke_Joins` | Bars and spikes stick out past the corners of outlined shapes. |
+| `d2d1-Effects_CPU` | Glows and drop shadows are drawn hard-edged instead of blurred. (0003 makes the blur faster.) |
+| `d2d1-Shape_AA` | Shapes have jagged edges: Wine ignored Direct2D's default per-primitive antialiasing. Set `WINE_D2D_AA=0` to turn the smoothing off. |
+| `dcomp-Frame_Readback` | Showing each frame allocates new buffers every time, which costs CPU time while a plugin animates. |
+| `d2d1-Flat_Beziers` | The program freezes while drawing some shapes made of straight lines (seen when opening reFX Rippler's library). |
+| `kernelbase-GetPhysicallyInstalledSystemMemory` | Plugins that identify the computer by its installed memory ask to be activated again after some reboots, using up activations. |
+| `user32-recursive-activation` 0003 | Every second mouse click is lost, so double-clicks don't work. This bug comes from Wine Staging's own `user32-recursive-activation` patch; official Wine isn't affected. |
+
+Tested with reFX Nexus 5, Rippler, Vanguard and reFX Cloud, and HahmoDSP
+SuperClassic, in REAPER through yabridge 5.1.2. Test system: Wine Staging 11.23
+(Wine commit `23d161d8c6b`), the default wined3d OpenGL renderer (no DXVK), an AMD
+RX 7900 and KDE Plasma on Wayland. Wine's own d2d1 tests pass with the patches,
+and its dxgi, user32 and gdi32 tests show no new failures.
+
+Known limitations:
+
+- The dcomp and dxgi patches build on Wine Staging's existing DirectComposition
+  patchset, so they can't be used with official Wine.
+- `kernelbase-GetPhysicallyInstalledSystemMemory` rounds the installed memory up
+  to whole gigabytes so that it stays the same between boots. Windows reports the
+  exact size of the memory modules instead.
+- Effects are rendered on the CPU, and only Gaussian blur and convolve matrix
+  effects are handled.
+- Antialiasing covers shapes filled or outlined with solid colours and gradients.
+  Shapes drawn with image brushes or through opacity masks keep hard edges, and
+  round line joins and caps are drawn square or bevelled. Smoothed edges are
+  computed on the CPU; still shapes are cached, moving ones cost a little more.
+- After a window is uncovered without the program redrawing, it can show
+  slightly old content for up to a quarter of a second.
+
+Building
+--------
+
+Build it exactly like Wine Staging (see below), with the Wine source at the commit
+named in `staging/upstream-commit`:
+
+```
+./staging/patchinstall.py DESTDIR=/path/to/wine-source --all
+```
+
+The extra patchsets are applied together with all of Wine Staging. Then configure
+and build Wine as usual.
+
+License
+-------
+
+Same as Wine Staging: LGPL 2.1 or later; see [LICENSE.md](LICENSE.md).
+
+The original Wine Staging README follows.
+
+---
+
 What is Wine Staging?
 ---------------------
 
