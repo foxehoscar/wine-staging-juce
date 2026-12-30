@@ -32,11 +32,17 @@ What the extra patches fix
 | `kernelbase-GetPhysicallyInstalledSystemMemory` | Plugins that identify the computer by its installed memory ask to be activated again after some reboots, using up activations. |
 | `user32-recursive-activation` 0003 | Every second mouse click is lost, so double-clicks don't work. This bug comes from Wine Staging's own `user32-recursive-activation` patch; official Wine isn't affected. |
 
-Tested with reFX Nexus 5, Rippler, Vanguard and reFX Cloud, and HahmoDSP
-SuperClassic, in REAPER through yabridge 5.1.2. Test system: Wine Staging 11.23
-(Wine commit `23d161d8c6b`), the default wined3d OpenGL renderer (no DXVK), an AMD
-RX 7900 and KDE Plasma on Wayland. Wine's own d2d1 tests pass with the patches,
-and its dxgi, user32 and gdi32 tests show no new failures.
+Tested with reFX Nexus 5, Rippler, Vanguard and reFX Cloud, HahmoDSP
+SuperClassic, and Native Instruments Massive XL in REAPER through yabridge
+5.1.2. Runtime test system: Wine Staging 11.23 (Wine commit `23d161d8c6b`),
+the default wined3d OpenGL renderer (no DXVK), an AMD RX 7900 and KDE Plasma on
+Wayland. Wine's own d2d1 tests pass with the patches, and its dxgi, user32 and
+gdi32 tests show no new failures.
+
+**Current base:** Rebased onto Wine Staging `v12.0-rc3` (Wine commit
+`c8cb72863a2`), where all patches apply cleanly with `patchinstall.py --all`.
+No prebuilt binaries are published yet; apply and build from source as shown
+below.
 
 Known limitations:
 
@@ -51,6 +57,9 @@ Known limitations:
   Shapes drawn with image brushes or through opacity masks keep hard edges, and
   round line joins and caps are drawn square or bevelled. Smoothed edges are
   computed on the CPU; still shapes are cached, moving ones cost a little more.
+- `dxgi 0068`/`0070` copies stay on the GPU (`wined3d`/OpenGL); `dcomp` still
+  performs a CPU readback to composite via GDI, though `dcomp-Frame_Readback`
+  reuses the staging texture/DIB and skips frames when no `Present()` occurred.
 - After a window is uncovered without the program redrawing, it can show
   slightly old content for up to a quarter of a second.
 
