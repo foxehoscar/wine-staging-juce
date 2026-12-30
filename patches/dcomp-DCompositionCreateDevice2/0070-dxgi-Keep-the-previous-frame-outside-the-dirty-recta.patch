@@ -62,14 +62,15 @@ index 5b28b3629c2..270b77a9447 100644
      if (FAILED(IDXGISwapChain4_GetBuffer(iface, 0, &IID_ID3D11Texture2D, (void **)&back_buffer)))
          return;
      ID3D11Texture2D_GetDesc(back_buffer, &desc);
-@@ -365,7 +371,11 @@ static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *
+@@ -365,7 +371,12 @@ static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *
          IUnknown_Release(object);
      }
  
 -    if (!snapshot)
 +    if (snapshot)
 +    {
-+        merge = present_parameters && present_parameters->DirtyRectsCount;
++        merge = present_parameters && present_parameters->DirtyRectsCount
++                && present_parameters->pDirtyRects;
 +    }
 +    else
      {
@@ -84,7 +85,7 @@ index 5b28b3629c2..270b77a9447 100644
              goto done;
          }
          IDXGISwapChain4_SetPrivateDataInterface(iface, &dxgi_composition_snapshot_guid, (IUnknown *)snapshot);
-@@ -385,7 +395,30 @@ static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *
+@@ -385,7 +396,31 @@ static void d3d11_swapchain_update_composition_snapshot(struct d3d11_swapchain *
          multithread = NULL;
      if (multithread)
          ID3D11Multithread_Enter(multithread);
@@ -94,16 +95,17 @@ index 5b28b3629c2..270b77a9447 100644
 +        for (i = 0; i < present_parameters->DirtyRectsCount; ++i)
 +        {
 +            const RECT *r = &present_parameters->pDirtyRects[i];
++            LONG left = max(r->left, 0), top = max(r->top, 0);
++            LONG right = min(r->right, (LONG)desc.Width), bottom = min(r->bottom, (LONG)desc.Height);
 +
-+            box.left = max(r->left, 0);
-+            box.top = max(r->top, 0);
-+            box.right = min(r->right, (LONG)desc.Width);
-+            box.bottom = min(r->bottom, (LONG)desc.Height);
++            if (left >= right || top >= bottom)
++                continue;
++            box.left = left;
++            box.top = top;
++            box.right = right;
++            box.bottom = bottom;
 +            box.front = 0;
 +            box.back = 1;
-+            if (r->left >= r->right || r->top >= r->bottom
-+                    || (LONG)box.left >= (LONG)box.right || (LONG)box.top >= (LONG)box.bottom)
-+                continue;
 +            ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)snapshot, 0,
 +                    box.left, box.top, 0, (ID3D11Resource *)back_buffer, 0, &box);
 +        }
@@ -116,7 +118,7 @@ index 5b28b3629c2..270b77a9447 100644
      if (multithread)
      {
          ID3D11Multithread_Leave(multithread);
-@@ -399,9 +432,19 @@ done:
+@@ -399,9 +434,19 @@ done:
      ID3D11Texture2D_Release(back_buffer);
  }
  
@@ -137,7 +139,7 @@ index 5b28b3629c2..270b77a9447 100644
      HRESULT hr;
  
      if (sync_interval > 4)
-@@ -420,14 +463,20 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+@@ -420,14 +465,20 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
          return S_OK;
      }
  
@@ -161,7 +163,7 @@ index 5b28b3629c2..270b77a9447 100644
      return hr;
  }
  
-@@ -437,7 +486,7 @@ static HRESULT STDMETHODCALLTYPE DECLSPEC_HOTPATCH d3d11_swapchain_Present(IDXGI
+@@ -437,7 +488,7 @@ static HRESULT STDMETHODCALLTYPE DECLSPEC_HOTPATCH d3d11_swapchain_Present(IDXGI
  
      TRACE("iface %p, sync_interval %u, flags %#x.\n", iface, sync_interval, flags);
  
@@ -170,7 +172,7 @@ index 5b28b3629c2..270b77a9447 100644
  }
  
  static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetBuffer(IDXGISwapChain4 *iface,
-@@ -884,10 +933,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_Present1(IDXGISwapChain4 *iface
+@@ -884,10 +935,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_Present1(IDXGISwapChain4 *iface
      TRACE("iface %p, sync_interval %u, flags %#x, present_parameters %p.\n",
              iface, sync_interval, flags, present_parameters);
  
